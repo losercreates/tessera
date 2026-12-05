@@ -45,12 +45,23 @@ class HttpUpstreamClient : public IUpstreamClient {
   [[nodiscard]] std::string_view Endpoint() const noexcept override;
   [[nodiscard]] std::string_view DefaultModel() const noexcept override;
 
+  // Validation & TLS trust bundle diagnostics
+  [[nodiscard]] bool IsTlsConfigValid(std::string* error_msg = nullptr) const noexcept;
+  [[nodiscard]] static bool ValidateTlsCaFile(
+      std::string_view ca_file,
+      std::string* error_msg = nullptr);
+
   // JSON serialization & response extraction helpers
   static std::string SerializeOpenAIRequest(const UpstreamRequest& req);
   static UpstreamResponse ParseOpenAIResponse(int status_code, std::string_view body, double latency_ms);
 
  private:
+  void InitTlsContext();
+
   UpstreamProviderConfig config_;
+  std::shared_ptr<void> tls_ctx_;
+  bool tls_valid_{true};
+  std::string tls_error_;
 };
 
 }  // namespace tessera

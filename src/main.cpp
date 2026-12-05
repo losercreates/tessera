@@ -82,6 +82,20 @@ int main(int argc, char** argv) {
     if (IsTruthyEnv(std::getenv("TESSERA_MOCK_UPSTREAMS"))) {
       use_mock_upstreams = true;
     }
+    if (const char* env_keys = std::getenv("GATEWAY_API_KEYS")) {
+      config.api_keys_raw = env_keys;
+    }
+    if (const char* env_client_rpm = std::getenv("GATEWAY_CLIENT_RPM")) {
+      if (*env_client_rpm != '\0') {
+        config.client_rpm = static_cast<uint32_t>(std::stoul(env_client_rpm));
+      }
+    }
+    if (const char* env_cors = std::getenv("CORS_ALLOW_ORIGIN")) {
+      config.cors_allow_origin = env_cors;
+    }
+    if (const char* env_ca = std::getenv("TESSERA_TLS_CA_FILE")) {
+      if (*env_ca != '\0') config.tls_ca_file = env_ca;
+    }
 
     for (int i = 1; i < argc; ++i) {
       std::string arg = argv[i];
@@ -115,6 +129,17 @@ int main(int argc, char** argv) {
         use_mock_redis = true;
       } else if (arg == "--mock-upstreams") {
         use_mock_upstreams = true;
+      } else if (arg.rfind("--api-keys=", 0) == 0) {
+        config.api_keys_raw = arg.substr(11);
+      } else if (arg.rfind("--client-rpm=", 0) == 0) {
+        config.client_rpm = static_cast<uint32_t>(std::stoul(arg.substr(13)));
+      } else if (arg.rfind("--cors-allow-origin=", 0) == 0) {
+        config.cors_allow_origin = arg.substr(20);
+      } else if (arg.rfind("--tls-ca-file=", 0) == 0) {
+        config.tls_ca_file = arg.substr(14);
+        if (!config.tls_ca_file.empty()) {
+          ::setenv("TESSERA_TLS_CA_FILE", config.tls_ca_file.c_str(), 1);
+        }
       } else if (arg.rfind("--log_level=", 0) == 0) {
         std::string lvl = arg.substr(12);
         if (lvl == "debug") tessera::Logger::Instance().SetLevel(tessera::LogLevel::DEBUG);
@@ -126,6 +151,14 @@ int main(int argc, char** argv) {
   } catch (const std::exception& e) {
     TESSERA_LOG_ERROR("Invalid gateway configuration: {}", e.what());
     return 1;
+  }
+
+  if (!config.tls_ca_file.empty()) {
+    std::string tls_err;
+    if (!tessera::HttpUpstreamClient::ValidateTlsCaFile(config.tls_ca_file, &tls_err)) {
+      TESSERA_LOG_ERROR("Startup failed due to invalid TESSERA_TLS_CA_FILE: {}", tls_err);
+      return 1;
+    }
   }
 
   // Configure Redis connection pool
@@ -182,6 +215,7 @@ int main(int argc, char** argv) {
   auto pipeline = std::make_shared<tessera::CachedCompletionBackend>(model_router, two_tier_cache);
 
   tessera::GatewayServer server(config, pipeline);
+  server.SetClientRateLimiter(rate_limiter);
   server.SetModelListProvider([model_router]() {
     std::vector<tessera::ModelInfo> models;
     for (const auto& model_id : model_router->GetRegisteredModels()) {

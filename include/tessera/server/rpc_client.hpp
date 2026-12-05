@@ -18,7 +18,11 @@ namespace tessera {
  */
 class RpcClient {
  public:
-  RpcClient(std::string host, uint16_t port, uint32_t timeout_ms = 5000);
+  RpcClient(
+      std::string host,
+      uint16_t port,
+      uint32_t timeout_ms = 5000,
+      std::string api_key = "");
 
   Status Complete(const ChatCompletionRequest& req, ChatCompletionResponse* resp);
   Status CheckHealth(HealthStatus* out_status);
@@ -27,6 +31,7 @@ class RpcClient {
   std::string host_;
   uint16_t port_;
   uint32_t timeout_ms_;
+  std::string api_key_;
 };
 
 struct HttpClientResponse {

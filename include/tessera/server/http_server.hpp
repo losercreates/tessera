@@ -19,6 +19,7 @@ struct HttpRequest {
   std::string method;
   std::string path;
   std::string query;
+  std::string client_ip;
   std::unordered_map<std::string, std::string> headers;  // lowercased header names
   std::string body;
 

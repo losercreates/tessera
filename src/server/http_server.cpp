@@ -410,6 +410,22 @@ void HttpServer::HandleConnection(int client_fd) {
   }
 
   HttpRequest req;
+  sockaddr_storage peer_addr{};
+  socklen_t peer_len = sizeof(peer_addr);
+  if (::getpeername(client_fd, reinterpret_cast<sockaddr*>(&peer_addr), &peer_len) == 0) {
+    char ip_buf[INET6_ADDRSTRLEN]{};
+    if (peer_addr.ss_family == AF_INET) {
+      const auto* sin = reinterpret_cast<const sockaddr_in*>(&peer_addr);
+      if (::inet_ntop(AF_INET, &sin->sin_addr, ip_buf, sizeof(ip_buf))) {
+        req.client_ip = ip_buf;
+      }
+    } else if (peer_addr.ss_family == AF_INET6) {
+      const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&peer_addr);
+      if (::inet_ntop(AF_INET6, &sin6->sin6_addr, ip_buf, sizeof(ip_buf))) {
+        req.client_ip = ip_buf;
+      }
+    }
+  }
   req.method = std::string(request_line.substr(0, sp1));
   std::string_view target = request_line.substr(sp1 + 1, sp2 - sp1 - 1);
   auto qmark = target.find('?');

@@ -25,6 +25,12 @@ class DistributedRateLimiter {
   // Check rate limit and deduct tokens atomically via Redis Lua
   RateLimitResult CheckAndConsume(const std::string& provider, double tokens_requested = 1.0);
 
+  // Evaluate a single ad-hoc rule against an explicit Redis key (e.g., per-client/API-key quotas)
+  RateLimitResult CheckAndConsumeRule(
+      std::string_view redis_key,
+      const RateLimitRule& rule,
+      double tokens_requested = 1.0);
+
  private:
   std::shared_ptr<RedisConnectionPool> redis_pool_;
   std::unordered_map<std::string, std::vector<RateLimitRule>> rules_by_provider_;

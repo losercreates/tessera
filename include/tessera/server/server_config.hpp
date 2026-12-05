@@ -18,6 +18,10 @@ struct ServerConfig {
   bool enable_rpc_listener{true};
   bool enable_http_listener{true};
   bool enable_metrics_listener{true};
+  std::string api_keys_raw;
+  std::string cors_allow_origin{"*"};
+  uint32_t client_rpm{0};
+  std::string tls_ca_file;
 
   [[nodiscard]] std::string Address() const {
     return host + ":" + std::to_string(port);

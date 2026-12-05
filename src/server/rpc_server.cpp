@@ -125,13 +125,36 @@ class GrpcCompletionCall : public GrpcCallTag {
       tessera::gateway::v1::GatewayService::AsyncService* service,
       grpc::ServerCompletionQueue* cq,
       std::atomic<bool>* stop_flag,
-      RpcServer::CompletionDispatchFn* on_completion)
+      RpcServer::CompletionDispatchFn* on_completion,
+      RpcServer::AuthCheckFn* on_auth)
       : service_(service),
         cq_(cq),
         stop_flag_(stop_flag),
         on_completion_(on_completion),
+        on_auth_(on_auth),
         responder_(&ctx_) {
     Proceed(true);
+  }
+
+  static std::string NormalizeGrpcPeerIp(const std::string& peer) {
+    std::string_view sv(peer);
+    if (sv.rfind("ipv4:", 0) == 0) {
+      sv.remove_prefix(5);
+    } else if (sv.rfind("ipv6:", 0) == 0) {
+      sv.remove_prefix(5);
+    }
+    if (!sv.empty() && sv.front() == '[') {
+      size_t end_br = sv.find(']');
+      if (end_br != std::string_view::npos) {
+        return std::string(sv.substr(1, end_br - 1));
+      }
+    }
+    size_t first_colon = sv.find(':');
+    size_t last_colon = sv.rfind(':');
+    if (last_colon != std::string_view::npos && first_colon == last_colon) {
+      return std::string(sv.substr(0, last_colon));
+    }
+    return std::string(sv);
   }
 
   void Proceed(bool ok) override {
@@ -142,11 +165,28 @@ class GrpcCompletionCall : public GrpcCallTag {
     }
     if (state_ == State::PROCESS) {
       if (!stop_flag_->load(std::memory_order_acquire)) {
-        new GrpcCompletionCall(service_, cq_, stop_flag_, on_completion_);
+        new GrpcCompletionCall(service_, cq_, stop_flag_, on_completion_, on_auth_);
       }
       if (!ok) {
         delete this;
         return;
+      }
+
+      if (on_auth_ && *on_auth_) {
+        RpcRequestContext rctx;
+        rctx.client_ip = NormalizeGrpcPeerIp(ctx_.peer());
+        const auto& md = ctx_.client_metadata();
+        auto it = md.find("authorization");
+        if (it != md.end()) {
+          rctx.authorization.assign(it->second.data(), it->second.length());
+        }
+        Status auth_st = (*on_auth_)(rctx);
+        if (!auth_st.ok()) {
+          state_ = State::FINISH;
+          responder_.Finish(
+              pb_resp_, grpc::Status(ToGrpcStatusCode(auth_st.code), auth_st.message), this);
+          return;
+        }
       }
 
       ChatCompletionRequest req;
@@ -213,6 +253,7 @@ class GrpcCompletionCall : public GrpcCallTag {
   grpc::ServerCompletionQueue* cq_;
   std::atomic<bool>* stop_flag_;
   RpcServer::CompletionDispatchFn* on_completion_;
+  RpcServer::AuthCheckFn* on_auth_;
   grpc::ServerContext ctx_;
   tessera::gateway::v1::ChatCompletionRequest pb_req_;
   tessera::gateway::v1::ChatCompletionResponse pb_resp_;
@@ -228,6 +269,7 @@ struct RpcServer::Impl {
   size_t max_message_size;
   CompletionDispatchFn on_completion;
   HealthQueryFn on_health;
+  AuthCheckFn on_auth;
 
   std::atomic<bool> running{false};
   std::atomic<bool> stop_requested{false};
@@ -270,7 +312,7 @@ struct RpcServer::Impl {
     running.store(true, std::memory_order_release);
 
     // Seed initial acceptors for ChatCompletion and Check
-    new GrpcCompletionCall(&service, cq.get(), &stop_requested, &on_completion);
+    new GrpcCompletionCall(&service, cq.get(), &stop_requested, &on_completion, &on_auth);
     new GrpcHealthCall(&service, cq.get(), &stop_requested, &on_health);
 
     uint32_t threads = std::max(1u, worker_threads);
@@ -362,6 +404,7 @@ struct RpcServer::Impl {
   size_t max_message_size;
   CompletionDispatchFn on_completion;
   HealthQueryFn on_health;
+  AuthCheckFn on_auth;
 
   int listen_fd{-1};
   int wakeup_fds[2]{-1, -1};
@@ -622,6 +665,37 @@ struct RpcServer::Impl {
     }
 
     if (method == "ChatCompletion") {
+      if (on_auth) {
+        RpcRequestContext rctx;
+        sockaddr_storage paddr{};
+        socklen_t plen = sizeof(paddr);
+        if (::getpeername(cfd, reinterpret_cast<sockaddr*>(&paddr), &plen) == 0) {
+          char ip_buf[INET6_ADDRSTRLEN]{};
+          if (paddr.ss_family == AF_INET) {
+            const auto* sin = reinterpret_cast<const sockaddr_in*>(&paddr);
+            if (::inet_ntop(AF_INET, &sin->sin_addr, ip_buf, sizeof(ip_buf))) {
+              rctx.client_ip = ip_buf;
+            }
+          } else if (paddr.ss_family == AF_INET6) {
+            const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&paddr);
+            if (::inet_ntop(AF_INET6, &sin6->sin6_addr, ip_buf, sizeof(ip_buf))) {
+              rctx.client_ip = ip_buf;
+            }
+          }
+        }
+        if (const JsonValue* auth_val = envelope.Find("authorization"); auth_val && auth_val->IsString()) {
+          rctx.authorization = auth_val->AsString();
+        }
+        Status auth_st = on_auth(rctx);
+        if (!auth_st.ok()) {
+          JsonValue err = JsonValue::MakeObject();
+          err.Set("status_code", static_cast<int>(auth_st.code));
+          err.Set("status_message", auth_st.message);
+          SendTcpFrame(cfd, err.Dump());
+          return;
+        }
+      }
+
       const JsonValue* req_val = envelope.Find("request");
       ChatCompletionRequest req;
       std::string err_msg;
@@ -685,7 +759,8 @@ RpcServer::RpcServer(
     uint32_t worker_threads,
     size_t max_message_size,
     CompletionDispatchFn on_completion,
-    HealthQueryFn on_health)
+    HealthQueryFn on_health,
+    AuthCheckFn on_auth)
     : impl_(std::make_unique<Impl>()) {
   impl_->host = std::move(host);
   impl_->requested_port = port;
@@ -693,6 +768,7 @@ RpcServer::RpcServer(
   impl_->max_message_size = max_message_size;
   impl_->on_completion = std::move(on_completion);
   impl_->on_health = std::move(on_health);
+  impl_->on_auth = std::move(on_auth);
 }
 
 RpcServer::~RpcServer() {

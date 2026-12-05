@@ -95,6 +95,7 @@ struct UpstreamProviderConfig {
   std::string default_model = "llama-3.1-8b-instant";
   std::string endpoint = "https://api.groq.com/openai/v1/chat/completions";
   std::string api_key;
+  std::string tls_ca_file;
   CircuitBreakerConfig circuit_config;
 };
 
@@ -103,6 +104,7 @@ struct ProviderConfig {
   std::string endpoint;
   std::string api_key;
   std::string default_model;
+  std::string tls_ca_file;
   std::vector<std::string> supported_models;
   CircuitBreakerConfig circuit_config;
   std::vector<RateLimitRule> rate_limits;
@@ -114,6 +116,7 @@ struct ProviderConfig {
         endpoint(upc.endpoint),
         api_key(upc.api_key),
         default_model(upc.default_model),
+        tls_ca_file(upc.tls_ca_file),
         circuit_config(upc.circuit_config) {}
 
   [[nodiscard]] bool IsLocal() const noexcept {

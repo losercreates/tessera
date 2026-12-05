@@ -237,6 +237,9 @@ ProviderConfig ProviderRegistry::DefaultGroqConfig() {
   if (const char* m = std::getenv("GROQ_MODEL")) {
     cfg.default_model = m;
   }
+  if (const char* ca = std::getenv("TESSERA_TLS_CA_FILE")) {
+    if (*ca != '\0') cfg.tls_ca_file = ca;
+  }
   return cfg;
 }
 
@@ -253,6 +256,9 @@ ProviderConfig ProviderRegistry::DefaultOpenRouterConfig() {
   }
   if (const char* m = std::getenv("OPENROUTER_MODEL")) {
     cfg.default_model = m;
+  }
+  if (const char* ca = std::getenv("TESSERA_TLS_CA_FILE")) {
+    if (*ca != '\0') cfg.tls_ca_file = ca;
   }
   return cfg;
 }
@@ -366,6 +372,10 @@ ProviderRegistry ProviderRegistry::LoadFromEnvironment(
       cfg.rate_limits.push_back(rule);
     }
 
+    if (const char* ca = std::getenv("TESSERA_TLS_CA_FILE")) {
+      if (*ca != '\0') cfg.tls_ca_file = ca;
+    }
+
     std::string err;
     if (!registry.RegisterProvider(cfg, &err)) {
       TESSERA_LOG_WARN("Skipping invalid provider '{}' (index {}) from environment: {}", name, idx, err);
@@ -471,6 +481,10 @@ ProviderRegistry ProviderRegistry::LoadFromEnvironment(
         rule.refill_rate_per_sec = rpd / 86400.0;
         rule.ttl_seconds = 86400;
         cfg.rate_limits.push_back(rule);
+      }
+
+      if (const char* ca = std::getenv("TESSERA_TLS_CA_FILE")) {
+        if (*ca != '\0') cfg.tls_ca_file = ca;
       }
 
       std::string err;

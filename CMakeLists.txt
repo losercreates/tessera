@@ -47,6 +47,7 @@ set(CORE_SOURCES
   src/common/json.cpp
   src/backend/mock_backend.cpp
   src/server/call_data.cpp
+  src/server/auth.cpp
   src/server/http_server.cpp
   src/server/rpc_server.cpp
   src/server/rpc_client.cpp
@@ -160,6 +161,7 @@ if(BUILD_TESTS)
     tests/unit/test_model_router.cpp
     tests/unit/test_cache_first_cascade.cpp
     tests/unit/test_json.cpp
+    tests/unit/test_auth.cpp
   )
   target_link_libraries(unit_tests PRIVATE tessera_core)
   if(GTest_FOUND)
@@ -183,6 +185,7 @@ if(BUILD_TESTS)
     tests/integration/test_provider_rate_isolation.cpp
     tests/integration/test_eval_integration.cpp
     tests/integration/test_live_ingress.cpp
+    tests/integration/test_security_hardening.cpp
   )
   target_link_libraries(integration_tests PRIVATE tessera_core)
   if(GTest_FOUND)

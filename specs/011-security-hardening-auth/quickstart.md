@@ -2,7 +2,7 @@
 
 **Feature**: `011-security-hardening-auth`  
 **Date**: 2026-12-04  
-**Status**: Planned Validation Scenarios
+**Status**: Verified (Debug + ASan/UBSan 0-warning build, `4/4` CTest targets, `verify_metrics_format.sh`, and Scenario 1 authenticated CLI/`curl`/CORS/per-key quota isolation passed)
 
 ---
 

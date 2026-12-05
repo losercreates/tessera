@@ -20,6 +20,7 @@ void PrintUsage(const char* prog) {
             << "  --message=<text>       Prompt text for completion request\n"
             << "  --model=<id>           Target model identifier (default: \"auto\")\n"
             << "  --no-cache             Bypass cache reads via request flag/header\n"
+            << "  --api-key=<token>      Bearer API key (default: $GATEWAY_API_KEY)\n"
             << "  --http                 Use OpenAI HTTP REST ingress instead of RPC\n"
             << "  --stream               Use HTTP SSE streaming (implies --http)\n"
             << "  --timeout-ms=<ms>      Remote request timeout in ms (default: 5000)\n"
@@ -43,9 +44,13 @@ int main(int argc, char** argv) {
   bool stream = false;
   std::string user_msg = "Hello, gateway!";
   std::string model = "auto";
+  std::string api_key;
 
   if (const char* env_host = std::getenv("GATEWAY_HOST")) {
     if (*env_host != '\0') host = env_host;
+  }
+  if (const char* env_key = std::getenv("GATEWAY_API_KEY")) {
+    if (*env_key != '\0') api_key = env_key;
   }
   if (const char* env_port = std::getenv("GATEWAY_PORT")) {
     port = static_cast<uint16_t>(std::stoi(env_port));
@@ -91,6 +96,8 @@ int main(int argc, char** argv) {
       has_message = true;
     } else if (arg.rfind("--model=", 0) == 0) {
       model = arg.substr(8);
+    } else if (arg.rfind("--api-key=", 0) == 0) {
+      api_key = arg.substr(10);
     } else {
       std::cerr << "Unknown option: " << arg << "\n";
       PrintUsage(argv[0]);
@@ -133,6 +140,12 @@ int main(int argc, char** argv) {
       req.no_cache = no_cache;
 
       std::string json_body = tessera::json_codec::ChatRequestToJson(req).Dump();
+      std::vector<std::pair<std::string, std::string>> http_headers = {
+          {"Content-Type", "application/json"},
+      };
+      if (!api_key.empty()) {
+        http_headers.emplace_back("Authorization", "Bearer " + api_key);
+      }
       tessera::HttpClientResponse hresp;
       std::string streamed_text;
       tessera::Status st = tessera::HttpRequestSync(
@@ -141,7 +154,7 @@ int main(int argc, char** argv) {
           "POST",
           "/v1/chat/completions",
           json_body,
-          {{"Content-Type", "application/json"}},
+          http_headers,
           &hresp,
           timeout_ms,
           [&](std::string_view sse_data) {
@@ -179,7 +192,7 @@ int main(int argc, char** argv) {
       }
       std::cout << "-------------------------------------\n";
     } else {
-      tessera::RpcClient client(host, port, timeout_ms);
+      tessera::RpcClient client(host, port, timeout_ms, api_key);
       tessera::ChatCompletionRequest req;
       req.model = model;
       req.messages.push_back(tessera::ChatMessage{.role = "system", .content = "You are a helpful assistant."});

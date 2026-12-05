@@ -150,8 +150,11 @@ std::string HttpClientResponse::Header(std::string_view key) const {
   return "";
 }
 
-RpcClient::RpcClient(std::string host, uint16_t port, uint32_t timeout_ms)
-    : host_(std::move(host)), port_(port), timeout_ms_(timeout_ms) {}
+RpcClient::RpcClient(std::string host, uint16_t port, uint32_t timeout_ms, std::string api_key)
+    : host_(std::move(host)),
+      port_(port),
+      timeout_ms_(timeout_ms),
+      api_key_(std::move(api_key)) {}
 
 Status RpcClient::Complete(const ChatCompletionRequest& req, ChatCompletionResponse* resp) {
   if (resp == nullptr) {
@@ -165,6 +168,9 @@ Status RpcClient::Complete(const ChatCompletionRequest& req, ChatCompletionRespo
 
   grpc::ClientContext ctx;
   ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(timeout_ms_));
+  if (!api_key_.empty()) {
+    ctx.AddMetadata("authorization", "Bearer " + api_key_);
+  }
 
   tessera::gateway::v1::ChatCompletionRequest pb_req;
   pb_req.set_model(req.model);
@@ -215,6 +221,9 @@ Status RpcClient::Complete(const ChatCompletionRequest& req, ChatCompletionRespo
 
   JsonValue env = JsonValue::MakeObject();
   env.Set("method", "ChatCompletion");
+  if (!api_key_.empty()) {
+    env.Set("authorization", "Bearer " + api_key_);
+  }
   env.Set("request", json_codec::ChatRequestToJson(req));
   std::string payload = env.Dump();
 
@@ -281,6 +290,9 @@ Status RpcClient::CheckHealth(HealthStatus* out_status) {
 
   grpc::ClientContext ctx;
   ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(timeout_ms_));
+  if (!api_key_.empty()) {
+    ctx.AddMetadata("authorization", "Bearer " + api_key_);
+  }
 
   tessera::gateway::v1::HealthCheckRequest pb_req;
   tessera::gateway::v1::HealthCheckResponse pb_resp;

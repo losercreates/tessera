@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include "tessera/backend/upstream_client.hpp"
 #include "tessera/common/json.hpp"
 #include <string>
 
@@ -125,4 +126,60 @@ TEST(JsonTest, OpenAIChatRequestAndResponseRoundtrip) {
   ASSERT_TRUE(JsonValue::Parse(sse_chunk, &parsed_chunk));
   EXPECT_EQ(parsed_chunk.Find("object")->AsString(), "chat.completion.chunk");
   EXPECT_EQ(parsed_chunk.Find("choices")->AsArray()[0].Find("delta")->Find("content")->AsString(), "Hello!");
+}
+
+TEST(JsonTest, UpstreamSerializeAndParseHandlesEscapesDecoysAndErrors) {
+  UpstreamRequest up_req;
+  up_req.model = "vendor/\"special\"\\model\n1";
+  up_req.temperature = 0.3f;
+  up_req.max_tokens = 64;
+  up_req.messages.push_back(ChatMessage{
+      .role = "user\trole",
+      .content = std::string("Quote \"hi\" ctrl:\x01\x1f emoji:\xF0\x9F\x98\x80"),
+      .name = "alice\"1",
+  });
+
+  std::string serialized = HttpUpstreamClient::SerializeOpenAIRequest(up_req);
+  JsonValue parsed_req;
+  ASSERT_TRUE(JsonValue::Parse(serialized, &parsed_req));
+  EXPECT_EQ(parsed_req.Find("model")->AsString(), up_req.model);
+  EXPECT_EQ(parsed_req.Find("messages")->AsArray()[0].Find("role")->AsString(), up_req.messages[0].role);
+  EXPECT_EQ(parsed_req.Find("messages")->AsArray()[0].Find("content")->AsString(), up_req.messages[0].content);
+  EXPECT_EQ(parsed_req.Find("messages")->AsArray()[0].Find("name")->AsString(), "alice\"1");
+
+  // Decoy "content": inside reasoning field must not shadow choices[0].message.content
+  std::string upstream_ok =
+      R"({"id":"x","model":"m1","reasoning":"\"content\":\"DECOY\"","choices":[{"message":{"role":"assistant","content":"Real \"answer\"\nline2"}}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}})";
+  UpstreamResponse r1 = HttpUpstreamClient::ParseOpenAIResponse(200, upstream_ok, 12.5);
+  EXPECT_EQ(r1.status_code, 200);
+  EXPECT_EQ(r1.model, "m1");
+  EXPECT_EQ(r1.completion_text, "Real \"answer\"\nline2");
+  EXPECT_EQ(r1.prompt_tokens, 11u);
+  EXPECT_EQ(r1.completion_tokens, 7u);
+  EXPECT_EQ(r1.total_tokens, 18u);
+
+  // Empty choices array does not crash
+  UpstreamResponse empty_choices =
+      HttpUpstreamClient::ParseOpenAIResponse(200, R"({"model":"m1","choices":[]})", 5.0);
+  EXPECT_EQ(empty_choices.status_code, 200);
+  EXPECT_TRUE(empty_choices.completion_text.empty());
+
+  // Malformed or over-nested 2xx JSON fails closed with 502
+  UpstreamResponse bad_2xx = HttpUpstreamClient::ParseOpenAIResponse(200, "{truncated", 1.0);
+  EXPECT_EQ(bad_2xx.status_code, 502);
+  std::string deep(100, '[');
+  deep.append(100, ']');
+  UpstreamResponse deep_2xx = HttpUpstreamClient::ParseOpenAIResponse(200, deep, 1.0);
+  EXPECT_EQ(deep_2xx.status_code, 502);
+
+  // Error JSON extraction & non-JSON 5xx HTML fallback
+  UpstreamResponse err_json =
+      HttpUpstreamClient::ParseOpenAIResponse(429, R"({"error":{"message":"Quota hit","type":"rate_limit"}})", 2.0);
+  EXPECT_EQ(err_json.status_code, 429);
+  EXPECT_EQ(err_json.error_message, "Quota hit");
+
+  UpstreamResponse err_html =
+      HttpUpstreamClient::ParseOpenAIResponse(503, "<html><body>503 Service Unavailable</body></html>", 2.0);
+  EXPECT_EQ(err_html.status_code, 503);
+  EXPECT_NE(err_html.error_message.find("503"), std::string::npos);
 }

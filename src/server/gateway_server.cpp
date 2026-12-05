@@ -110,6 +110,14 @@ bool GatewayServer::Start() {
     return true;
   }
 
+  std::string auth_err;
+  auto parsed_auth = GatewayAuthRegistry::CreateFromCsv(config_.api_keys_raw, &auth_err);
+  if (!parsed_auth.has_value()) {
+    TESSERA_LOG_ERROR("GatewayServer failed starting due to invalid GATEWAY_API_KEYS: {}", auth_err);
+    return false;
+  }
+  auth_registry_ = std::move(*parsed_auth);
+
   draining_.store(false, std::memory_order_release);
   health_service_.SetStatus(HealthStatus::SERVING);
   unified_http_metrics_ = false;
@@ -128,7 +136,10 @@ bool GatewayServer::Start() {
         [this](ChatCompletionRequest req, RpcServer::CompletionCallback cb) {
           ProcessRequestAsync(std::move(req), std::move(cb));
         },
-        [this]() { return CheckHealth(); });
+        [this]() { return CheckHealth(); },
+        [this](const RpcRequestContext& rctx) {
+          return AuthorizeAndCheckClientQuota(rctx.authorization, rctx.client_ip);
+        });
     if (!rpc_server_->Start()) {
       TESSERA_LOG_ERROR("Failed starting RPC listener on {}:{}", config_.host, config_.port);
       rpc_server_.reset();
@@ -362,13 +373,101 @@ uint16_t GatewayServer::BoundMetricsPort() const noexcept {
   return metrics_server_ ? metrics_server_->BoundPort() : 0;
 }
 
-void GatewayServer::SendMappedHttpError(HttpResponseWriter& writer, const Status& status) const {
+void GatewayServer::SetClientRateLimiter(std::shared_ptr<DistributedRateLimiter> limiter) {
+  std::lock_guard<std::mutex> lock(client_limiter_mutex_);
+  client_rate_limiter_ = std::move(limiter);
+}
+
+bool GatewayServer::IsCorsEnabled() const noexcept {
+  return !config_.cors_allow_origin.empty() && config_.cors_allow_origin != "none";
+}
+
+void GatewayServer::AppendCorsHeaders(
+    std::vector<std::pair<std::string, std::string>>& headers,
+    bool preflight) const {
+  if (!IsCorsEnabled()) return;
+  headers.emplace_back("Access-Control-Allow-Origin", config_.cors_allow_origin);
+  if (config_.cors_allow_origin != "*") {
+    headers.emplace_back("Vary", "Origin");
+  }
+  if (preflight) {
+    headers.emplace_back("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    headers.emplace_back(
+        "Access-Control-Allow-Headers",
+        "Authorization, Content-Type, Cache-Control, X-Correlation-Id");
+    headers.emplace_back("Access-Control-Max-Age", "86400");
+  }
+}
+
+Status GatewayServer::AuthorizeAndCheckClientQuota(
+    std::string_view auth_header,
+    std::string_view client_ip) const {
+  AuthCheckResult auth = auth_registry_.AuthorizeHeader(auth_header);
+  if (auth.enabled && !auth.authorized) {
+    return Status{StatusCode::UNAUTHENTICATED, "Invalid or missing API key"};
+  }
+
+  uint32_t effective_rpm = auth.rpm_override.value_or(config_.client_rpm);
+  if (effective_rpm == 0) {
+    return Status::OK();
+  }
+
+  std::shared_ptr<DistributedRateLimiter> limiter;
+  {
+    std::lock_guard<std::mutex> lock(client_limiter_mutex_);
+    limiter = client_rate_limiter_;
+  }
+  if (!limiter) {
+    return Status::OK();
+  }
+
+  std::string subject = !auth.key_id.empty()
+                            ? ("key_" + auth.key_id)
+                            : ("ip_" + (client_ip.empty() ? std::string("unknown") : std::string(client_ip)));
+  std::string redis_key = "ratelimit:client:" + subject + ":minute";
+
+  RateLimitRule rule;
+  rule.provider = subject;
+  rule.window_name = "minute";
+  rule.capacity = static_cast<double>(effective_rpm);
+  rule.refill_rate_per_sec = static_cast<double>(effective_rpm) / 60.0;
+  rule.ttl_seconds = 60;
+
+  RateLimitResult rl = limiter->CheckAndConsumeRule(redis_key, rule, 1.0);
+  if (!rl.allowed) {
+    return Status::ResourceExhausted(
+        "Client rate limit exceeded. Retry after " + std::to_string(rl.retry_after_ms) + "ms");
+  }
+  return Status::OK();
+}
+
+void GatewayServer::SendMappedHttpError(
+    HttpResponseWriter& writer,
+    const Status& status,
+    bool include_cors) const {
+  std::vector<std::pair<std::string, std::string>> headers;
+  if (include_cors) {
+    AppendCorsHeaders(headers, false);
+  }
+
+  if (status.code == StatusCode::UNAUTHENTICATED) {
+    headers.emplace_back("WWW-Authenticate", "Bearer realm=\"tessera\"");
+    writer.SendResponse(
+        401,
+        "Unauthorized",
+        "application/json",
+        json_codec::SerializeOpenAIError(status.message, "authentication_error", "invalid_api_key"),
+        headers);
+    return;
+  }
+
   if (status.code == StatusCode::INVALID_ARGUMENT) {
     writer.SendResponse(
         400,
         "Bad Request",
         "application/json",
-        json_codec::SerializeOpenAIError(status.message, "invalid_request_error", "invalid_argument"));
+        json_codec::SerializeOpenAIError(status.message, "invalid_request_error", "invalid_argument"),
+        headers);
     return;
   }
 
@@ -378,10 +477,10 @@ void GatewayServer::SendMappedHttpError(HttpResponseWriter& writer, const Status
           413,
           "Payload Too Large",
           "application/json",
-          json_codec::SerializeOpenAIError(status.message, "invalid_request_error", "payload_too_large"));
+          json_codec::SerializeOpenAIError(status.message, "invalid_request_error", "payload_too_large"),
+          headers);
       return;
     }
-    std::vector<std::pair<std::string, std::string>> headers;
     std::string retry_sec = ExtractRetryAfterSeconds(status.message);
     if (!retry_sec.empty()) {
       headers.emplace_back("Retry-After", std::move(retry_sec));
@@ -399,7 +498,8 @@ void GatewayServer::SendMappedHttpError(HttpResponseWriter& writer, const Status
       503,
       "Service Unavailable",
       "application/json",
-      json_codec::SerializeOpenAIError(status.message, "server_error", "service_unavailable"));
+      json_codec::SerializeOpenAIError(status.message, "server_error", "service_unavailable"),
+      headers);
 }
 
 void GatewayServer::HandleHttpRoute(
@@ -408,6 +508,12 @@ void GatewayServer::HandleHttpRoute(
     bool allow_openai,
     bool allow_metrics) {
   if (req.path == "/health") {
+    if (req.method == "OPTIONS" && allow_openai && IsCorsEnabled()) {
+      std::vector<std::pair<std::string, std::string>> cors_headers;
+      AppendCorsHeaders(cors_headers, true);
+      writer.SendResponse(204, "No Content", "text/plain", "", cors_headers);
+      return;
+    }
     if (req.method != "GET") {
       writer.SendResponse(
           405,
@@ -447,12 +553,34 @@ void GatewayServer::HandleHttpRoute(
   }
 
   if (allow_openai && req.path == "/v1/models") {
+    if (req.method == "OPTIONS") {
+      if (IsCorsEnabled()) {
+        std::vector<std::pair<std::string, std::string>> cors_headers;
+        AppendCorsHeaders(cors_headers, true);
+        writer.SendResponse(204, "No Content", "text/plain", "", cors_headers);
+      } else {
+        writer.SendResponse(
+            405,
+            "Method Not Allowed",
+            "application/json",
+            json_codec::SerializeOpenAIError("OPTIONS not enabled", "invalid_request_error"));
+      }
+      return;
+    }
+    std::vector<std::pair<std::string, std::string>> cors_headers;
+    AppendCorsHeaders(cors_headers, false);
     if (req.method != "GET") {
       writer.SendResponse(
           405,
           "Method Not Allowed",
           "application/json",
-          json_codec::SerializeOpenAIError("GET method required for /v1/models", "invalid_request_error"));
+          json_codec::SerializeOpenAIError("GET method required for /v1/models", "invalid_request_error"),
+          cors_headers);
+      return;
+    }
+    Status gate_st = AuthorizeAndCheckClientQuota(req.Header("authorization"), req.client_ip);
+    if (!gate_st.ok()) {
+      SendMappedHttpError(writer, gate_st, true);
       return;
     }
     auto models = ListModels();
@@ -469,41 +597,66 @@ void GatewayServer::HandleHttpRoute(
         200,
         "OK",
         "application/json",
-        json_codec::SerializeOpenAIModels(listed));
+        json_codec::SerializeOpenAIModels(listed),
+        cors_headers);
     return;
   }
 
   if (allow_openai && req.path == "/v1/chat/completions") {
+    if (req.method == "OPTIONS") {
+      if (IsCorsEnabled()) {
+        std::vector<std::pair<std::string, std::string>> cors_headers;
+        AppendCorsHeaders(cors_headers, true);
+        writer.SendResponse(204, "No Content", "text/plain", "", cors_headers);
+      } else {
+        writer.SendResponse(
+            405,
+            "Method Not Allowed",
+            "application/json",
+            json_codec::SerializeOpenAIError("OPTIONS not enabled", "invalid_request_error"));
+      }
+      return;
+    }
+    std::vector<std::pair<std::string, std::string>> cors_headers;
+    AppendCorsHeaders(cors_headers, false);
     if (req.method != "POST") {
       writer.SendResponse(
           405,
           "Method Not Allowed",
           "application/json",
           json_codec::SerializeOpenAIError(
-              "POST method required for /v1/chat/completions", "invalid_request_error"));
+              "POST method required for /v1/chat/completions", "invalid_request_error"),
+          cors_headers);
       return;
     }
 
     if (!TryAcquireInFlight()) {
       SendMappedHttpError(
-          writer, Status::Unavailable("Gateway server is shutting down or not serving"));
+          writer, Status::Unavailable("Gateway server is shutting down or not serving"), true);
       return;
     }
     InFlightGuard guard([this]() { ReleaseInFlight(); });
+
+    Status gate_st = AuthorizeAndCheckClientQuota(req.Header("authorization"), req.client_ip);
+    if (!gate_st.ok()) {
+      SendMappedHttpError(writer, gate_st, true);
+      return;
+    }
 
     if (req.body.size() > config_.max_message_size) {
       SendMappedHttpError(
           writer,
           Status::ResourceExhausted(
               "Request size exceeds configured maximum limit of " +
-              std::to_string(config_.max_message_size) + " bytes"));
+              std::to_string(config_.max_message_size) + " bytes"),
+          true);
       return;
     }
 
     ChatCompletionRequest chat_req;
     Status parse_status = json_codec::ParseOpenAIChatRequest(req.body, &chat_req);
     if (!parse_status.ok()) {
-      SendMappedHttpError(writer, parse_status);
+      SendMappedHttpError(writer, parse_status, true);
       return;
     }
 
@@ -518,7 +671,7 @@ void GatewayServer::HandleHttpRoute(
 
     Status val_status = ValidateRequest(chat_req, config_.max_message_size);
     if (!val_status.ok()) {
-      SendMappedHttpError(writer, val_status);
+      SendMappedHttpError(writer, val_status, true);
       return;
     }
 
@@ -531,7 +684,7 @@ void GatewayServer::HandleHttpRoute(
     }
 
     if (!exec_status.ok()) {
-      SendMappedHttpError(writer, exec_status);
+      SendMappedHttpError(writer, exec_status, true);
       return;
     }
 
@@ -552,6 +705,7 @@ void GatewayServer::HandleHttpRoute(
     if (!resp.cache_tier.empty()) {
       extra_headers.emplace_back("X-Tessera-Cache-Tier", resp.cache_tier);
     }
+    AppendCorsHeaders(extra_headers, false);
 
     if (!chat_req.stream) {
       writer.SendResponse(

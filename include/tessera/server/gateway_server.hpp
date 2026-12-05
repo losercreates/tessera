@@ -1,6 +1,8 @@
 #pragma once
 
 #include "tessera/backend/completion_backend.hpp"
+#include "tessera/ratelimit/rate_limiter.hpp"
+#include "tessera/server/auth.hpp"
 #include "tessera/server/call_data.hpp"
 #include "tessera/server/health_service.hpp"
 #include "tessera/server/http_server.hpp"
@@ -54,6 +56,9 @@ class GatewayServer {
   void SetModelListProvider(std::function<std::vector<ModelInfo>()> provider);
   [[nodiscard]] std::vector<ModelInfo> ListModels() const;
 
+  // Optional distributed per-client/API-key ingress rate limiter
+  void SetClientRateLimiter(std::shared_ptr<DistributedRateLimiter> limiter);
+
   // Health probe
   [[nodiscard]] HealthStatus CheckHealth() const noexcept {
     return health_service_.GetStatus();
@@ -85,11 +90,25 @@ class GatewayServer {
       HttpResponseWriter& writer,
       bool allow_openai,
       bool allow_metrics);
-  void SendMappedHttpError(HttpResponseWriter& writer, const Status& status) const;
+  void SendMappedHttpError(
+      HttpResponseWriter& writer,
+      const Status& status,
+      bool include_cors = false) const;
+  [[nodiscard]] Status AuthorizeAndCheckClientQuota(
+      std::string_view auth_header,
+      std::string_view client_ip) const;
+  [[nodiscard]] bool IsCorsEnabled() const noexcept;
+  void AppendCorsHeaders(
+      std::vector<std::pair<std::string, std::string>>& headers,
+      bool preflight = false) const;
 
   ServerConfig config_;
   std::shared_ptr<ICompletionBackend> backend_;
   HealthService health_service_;
+  GatewayAuthRegistry auth_registry_;
+
+  mutable std::mutex client_limiter_mutex_;
+  std::shared_ptr<DistributedRateLimiter> client_rate_limiter_;
 
   mutable std::mutex model_provider_mutex_;
   std::function<std::vector<ModelInfo>()> model_list_provider_;
