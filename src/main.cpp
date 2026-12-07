@@ -42,10 +42,14 @@ int main(int argc, char** argv) {
   tessera::ServerConfig config;
   std::string redis_host = "127.0.0.1";
   uint16_t redis_port = 6379;
+  std::string redis_password;
+  std::string onnx_model_path;
+  std::string onnx_vocab_path;
   uint32_t cache_ttl = 86400;
   float similarity_threshold = 0.95f;
   bool use_mock_redis = false;
   bool use_mock_upstreams = false;
+  bool use_mock_vector_store = false;
 
   try {
     // Initialize defaults from environment variables if present
@@ -54,6 +58,18 @@ int main(int argc, char** argv) {
     }
     if (const char* env_port = std::getenv("REDIS_PORT")) {
       redis_port = ParsePortArg(env_port);
+    }
+    if (const char* env_redis_pass = std::getenv("REDIS_PASSWORD")) {
+      redis_password = env_redis_pass;
+    }
+    if (const char* env_onnx_model = std::getenv("ONNX_MODEL_PATH")) {
+      onnx_model_path = env_onnx_model;
+    }
+    if (const char* env_onnx_vocab = std::getenv("ONNX_VOCAB_PATH")) {
+      onnx_vocab_path = env_onnx_vocab;
+    }
+    if (IsTruthyEnv(std::getenv("TESSERA_MOCK_VECTOR_STORE"))) {
+      use_mock_vector_store = true;
     }
     if (const char* env_gw_host = std::getenv("GATEWAY_HOST")) {
       if (*env_gw_host != '\0') config.host = env_gw_host;
@@ -121,6 +137,14 @@ int main(int argc, char** argv) {
         redis_host = arg.substr(13);
       } else if (arg.rfind("--redis-port=", 0) == 0) {
         redis_port = ParsePortArg(arg.substr(13));
+      } else if (arg.rfind("--redis-password=", 0) == 0) {
+        redis_password = arg.substr(17);
+      } else if (arg.rfind("--onnx-model=", 0) == 0) {
+        onnx_model_path = arg.substr(13);
+      } else if (arg.rfind("--onnx-vocab=", 0) == 0) {
+        onnx_vocab_path = arg.substr(13);
+      } else if (arg == "--mock-vector-store") {
+        use_mock_vector_store = true;
       } else if (arg.rfind("--cache-ttl=", 0) == 0) {
         cache_ttl = static_cast<uint32_t>(std::stoi(arg.substr(12)));
       } else if (arg.rfind("--similarity=", 0) == 0) {
@@ -165,6 +189,7 @@ int main(int argc, char** argv) {
   tessera::RedisPoolConfig pool_config;
   pool_config.host = redis_host;
   pool_config.port = redis_port;
+  pool_config.password = redis_password;
   pool_config.min_connections = 4;
   pool_config.max_connections = 16;
 
@@ -176,10 +201,26 @@ int main(int argc, char** argv) {
 
   // Two-Tier Cache Architecture:
   // Tier 1: SHA-256 Exact-Match Redis Cache (< 2ms)
-  // Tier 2: Local ONNX Semantic Vector Cache (< 20ms, similarity >= 0.95)
+  // Tier 2: ONNX / Mock Semantic Vector Cache (< 20ms, similarity >= 0.95)
   auto exact_cache = std::make_shared<tessera::ExactCacheService>(redis_pool, cache_ttl);
-  auto embedding_engine = std::make_shared<tessera::MockEmbeddingEngine>();
-  auto vector_store = std::make_shared<tessera::MockVectorIndex>();
+  auto embedding_engine = std::make_shared<tessera::OnnxEmbeddingEngine>(onnx_model_path, onnx_vocab_path);
+  if (!embedding_engine->Initialize()) {
+    TESSERA_LOG_ERROR("Startup failed: OnnxEmbeddingEngine::Initialize() failed (model='{}', vocab='{}')",
+                      onnx_model_path, onnx_vocab_path);
+    return 1;
+  }
+
+  std::shared_ptr<tessera::ISemanticCacheStore> vector_store;
+  if (use_mock_redis || use_mock_vector_store) {
+    vector_store = std::make_shared<tessera::MockVectorIndex>();
+  } else {
+    auto redis_vector_store = std::make_shared<tessera::RediSearchVectorStore>(redis_pool);
+    if (!redis_vector_store->InitializeSchema()) {
+      TESSERA_LOG_WARN("RediSearchVectorStore schema initialization did not succeed; semantic vector cache will fail open as misses");
+    }
+    vector_store = std::move(redis_vector_store);
+  }
+
   auto semantic_cache = std::make_shared<tessera::SemanticCacheService>(
       embedding_engine, vector_store, similarity_threshold, cache_ttl);
   auto two_tier_cache = std::make_shared<tessera::TwoTierCacheService>(exact_cache, semantic_cache);

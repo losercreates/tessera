@@ -94,3 +94,38 @@ TEST(VectorStoreTest, TtlExpirationEviction) {
   EXPECT_FALSE(res2.hit);
 }
 
+TEST(VectorStoreTest, RediSearchFailOpenOnUnhealthyOrMockPool) {
+  // Null pool fails open cleanly
+  RediSearchVectorStore null_store(nullptr);
+  EXPECT_FALSE(null_store.InitializeSchema());
+
+  PromptEmbedding emb;
+  emb.values[0] = 1.0f;
+  emb.Normalize();
+
+  SemanticCacheRecord rec;
+  rec.id = "r1";
+  rec.prompt = "hello";
+  rec.embedding = emb;
+  EXPECT_FALSE(null_store.Store(rec));
+  EXPECT_FALSE(null_store.Search(emb, 0.95f).hit);
+  null_store.Clear();
+
+  // MockRedisClient does not implement FT.* Command() -> returns nullopt -> fail-open
+  RedisPoolConfig cfg;
+  cfg.min_connections = 1;
+  cfg.max_connections = 2;
+  auto mock = std::make_shared<MockRedisClient>();
+  auto pool = std::make_shared<RedisConnectionPool>(cfg, mock);
+
+  RediSearchVectorStore store(pool);
+  EXPECT_FALSE(store.InitializeSchema());
+  EXPECT_FALSE(store.Store(rec));
+  EXPECT_FALSE(store.Search(emb, 0.95f).hit);
+
+  store.SetHealthy(false);
+  EXPECT_FALSE(store.IsHealthy());
+  EXPECT_FALSE(store.Search(emb, 0.95f).hit);
+  store.Clear();
+}
+

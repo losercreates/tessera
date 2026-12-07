@@ -131,6 +131,33 @@ TEST_F(EvaluationIntegrationTest, ReportFormattingMarkdownAndJson) {
   EXPECT_NE(json.find("\"total_queries\": 50"), std::string::npos);
   EXPECT_NE(json.find("\"tier2_semantic_hits\":"), std::string::npos);
   EXPECT_NE(json.find("\"max_rss_mb\":"), std::string::npos);
+  EXPECT_NE(json.find("\"negative_queries\":"), std::string::npos);
+  EXPECT_NE(json.find("\"semantic_false_positive_rate_pct\":"), std::string::npos);
+}
+
+TEST_F(EvaluationIntegrationTest, NegativeQueriesTrackFalsePositiveRate) {
+  auto ds = EvaluationDataset::GenerateDataset(100, 0.30, 0.10);
+  ASSERT_EQ(ds.size(), 100u);
+  size_t neg_count = 0;
+  for (const auto& q : ds) {
+    if (q.is_negative) {
+      neg_count++;
+      EXPECT_FALSE(q.is_paraphrase);
+      EXPECT_EQ(q.expected_tier, "upstream");
+    }
+  }
+  EXPECT_EQ(neg_count, 10u);
+
+  EvaluationRunner runner(cached_backend_);
+  EvaluationConfig cfg;
+  cfg.query_count = 100;
+  cfg.paraphrase_ratio = 0.30;
+  cfg.negative_ratio = 0.10;
+  cfg.concurrency = 2;
+
+  EvaluationReport report = runner.Run(cfg);
+  EXPECT_EQ(report.negative_queries, 10u);
+  EXPECT_LT(report.semantic_false_positive_rate_pct, 5.0);
 }
 
 }  // namespace tessera

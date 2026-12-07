@@ -32,7 +32,8 @@ EvaluationReport EvaluationRunner::Run(const EvaluationConfig& config) {
   EvaluationReport report;
   report.total_queries = static_cast<uint32_t>(config.query_count);
 
-  auto dataset = EvaluationDataset::GenerateDataset(config.query_count, config.paraphrase_ratio);
+  auto dataset = EvaluationDataset::GenerateDataset(
+      config.query_count, config.paraphrase_ratio, config.negative_ratio);
 
   std::vector<double> cold_latencies;
   std::vector<double> warm_latencies;
@@ -64,6 +65,12 @@ EvaluationReport EvaluationRunner::Run(const EvaluationConfig& config) {
 
       if (s.ok()) {
         report.successful_queries++;
+        if (item.is_negative) {
+          report.negative_queries++;
+          if (resp.cache_hit) {
+            report.false_positive_hits++;
+          }
+        }
 
         uint32_t query_tokens = resp.usage.total_tokens > 0 ? resp.usage.total_tokens : 48;
         total_tokens_potential += query_tokens;
@@ -90,9 +97,13 @@ EvaluationReport EvaluationRunner::Run(const EvaluationConfig& config) {
   } else {
     // Multi-threaded execution:
     // Phase 1: warm base queries concurrently across threads
-    // Phase 2: run paraphrase queries concurrently across threads
+    // Phase 2: run paraphrase + negative queries concurrently across threads
     size_t paraphrase_count = static_cast<size_t>(static_cast<double>(config.query_count) * config.paraphrase_ratio);
-    size_t base_count = config.query_count - paraphrase_count;
+    size_t negative_count = static_cast<size_t>(static_cast<double>(config.query_count) * config.negative_ratio);
+    if (paraphrase_count + negative_count > config.query_count) {
+      negative_count = config.query_count - paraphrase_count;
+    }
+    size_t base_count = config.query_count - paraphrase_count - negative_count;
 
     struct WorkerResult {
       std::vector<double> cold;
@@ -103,6 +114,8 @@ EvaluationReport EvaluationRunner::Run(const EvaluationConfig& config) {
       uint32_t tier1{0};
       uint32_t tier2{0};
       uint32_t misses{0};
+      uint32_t negatives{0};
+      uint32_t fp_hits{0};
       uint64_t tokens_pot{0};
       uint64_t tokens_saved{0};
     };
@@ -137,6 +150,12 @@ EvaluationReport EvaluationRunner::Run(const EvaluationConfig& config) {
 
             if (s.ok()) {
               res.success++;
+              if (item.is_negative) {
+                res.negatives++;
+                if (resp.cache_hit) {
+                  res.fp_hits++;
+                }
+              }
               uint32_t query_tokens = resp.usage.total_tokens > 0 ? resp.usage.total_tokens : 48;
               res.tokens_pot += query_tokens;
 
@@ -174,6 +193,8 @@ EvaluationReport EvaluationRunner::Run(const EvaluationConfig& config) {
         report.tier1_exact_hits += wr.tier1;
         report.tier2_semantic_hits += wr.tier2;
         report.cache_misses += wr.misses;
+        report.negative_queries += wr.negatives;
+        report.false_positive_hits += wr.fp_hits;
         total_tokens_potential += wr.tokens_pot;
         saved_tokens += wr.tokens_saved;
       }
@@ -195,6 +216,10 @@ EvaluationReport EvaluationRunner::Run(const EvaluationConfig& config) {
   uint32_t total_hits = report.tier1_exact_hits + report.tier2_semantic_hits;
   if (report.total_queries > 0) {
     report.cache_hit_ratio_pct = (static_cast<double>(total_hits) / static_cast<double>(report.total_queries)) * 100.0;
+  }
+  if (report.negative_queries > 0) {
+    report.semantic_false_positive_rate_pct =
+        (static_cast<double>(report.false_positive_hits) / static_cast<double>(report.negative_queries)) * 100.0;
   }
 
   // Calculate percentiles across all latencies
@@ -257,6 +282,7 @@ std::string EvaluationRunner::FormatMarkdownReport(const EvaluationReport& r) {
   oss << "| **Tier 1 Exact Hits** | " << r.tier1_exact_hits << " | > 0 | ✓ PASS |\n";
   oss << "| **Tier 2 Semantic Hits** | " << r.tier2_semantic_hits << " | >= 250 | " << (r.tier2_semantic_hits >= 250 ? "✓ PASS" : "INFO") << " |\n";
   oss << "| **Overall Cache Hit Rate** | " << std::fixed << std::setprecision(1) << r.cache_hit_ratio_pct << "% | > 25.0% | " << (r.cache_hit_ratio_pct > 25.0 ? "✓ PASS" : "INFO") << " |\n";
+  oss << "| **Negative Queries (Precision)** | " << r.negative_queries << " (FP: " << r.false_positive_hits << ", " << std::fixed << std::setprecision(1) << r.semantic_false_positive_rate_pct << "%) | < 5.0% FP | " << (r.semantic_false_positive_rate_pct < 5.0 ? "✓ PASS" : "✗ FAIL") << " |\n";
   oss << "| **Cold p95 Latency** | " << std::fixed << std::setprecision(2) << r.cold_p95_latency_ms << " ms | Baseline | INFO |\n";
   oss << "| **Warm p95 Latency** | " << std::fixed << std::setprecision(2) << r.warm_p95_latency_ms << " ms | < 20.0 ms | " << (r.warm_p95_latency_ms < 20.0 ? "✓ PASS" : "✗ FAIL") << " |\n";
   oss << "| **p95 Latency Reduction** | " << std::fixed << std::setprecision(1) << r.p95_latency_reduction_pct << "% | > 80.0% | " << (r.p95_latency_reduction_pct > 80.0 ? "✓ PASS" : "INFO") << " |\n";
@@ -283,6 +309,9 @@ std::string EvaluationRunner::FormatJsonReport(const EvaluationReport& r) {
   oss << "  \"tier2_semantic_hits\": " << r.tier2_semantic_hits << ",\n";
   oss << "  \"cache_misses\": " << r.cache_misses << ",\n";
   oss << "  \"cache_hit_ratio_pct\": " << r.cache_hit_ratio_pct << ",\n";
+  oss << "  \"negative_queries\": " << r.negative_queries << ",\n";
+  oss << "  \"false_positive_hits\": " << r.false_positive_hits << ",\n";
+  oss << "  \"semantic_false_positive_rate_pct\": " << r.semantic_false_positive_rate_pct << ",\n";
   oss << "  \"cold_p95_latency_ms\": " << r.cold_p95_latency_ms << ",\n";
   oss << "  \"warm_p95_latency_ms\": " << r.warm_p95_latency_ms << ",\n";
   oss << "  \"p95_latency_reduction_pct\": " << r.p95_latency_reduction_pct << ",\n";

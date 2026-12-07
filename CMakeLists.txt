@@ -33,6 +33,14 @@ find_package(OpenSSL REQUIRED)
 find_package(Protobuf QUIET)
 find_package(gRPC QUIET CONFIG)
 
+# Optional ONNX Runtime C++ SDK
+find_package(onnxruntime QUIET)
+if(onnxruntime_FOUND)
+  message(STATUS "ONNX Runtime found. Enabling real CPU ONNX inference (TESSERA_HAS_ONNXRUNTIME=1).")
+else()
+  message(STATUS "ONNX Runtime not found. Using deterministic MockEmbeddingEngine fallback.")
+endif()
+
 # Include directories
 include_directories(
   ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -107,6 +115,13 @@ if(Protobuf_FOUND AND gRPC_FOUND)
   target_link_libraries(tessera_core PUBLIC gRPC::grpc++ protobuf::libprotobuf)
 else()
   message(STATUS "System gRPC/Protobuf not found. Using self-contained high-performance native RPC models.")
+endif()
+
+if(onnxruntime_FOUND)
+  target_compile_definitions(tessera_core PUBLIC TESSERA_HAS_ONNXRUNTIME=1)
+  if(TARGET onnxruntime::onnxruntime)
+    target_link_libraries(tessera_core PUBLIC onnxruntime::onnxruntime)
+  endif()
 endif()
 
 # Server Executable
@@ -186,6 +201,7 @@ if(BUILD_TESTS)
     tests/integration/test_eval_integration.cpp
     tests/integration/test_live_ingress.cpp
     tests/integration/test_security_hardening.cpp
+    tests/integration/test_semantic_data_plane.cpp
   )
   target_link_libraries(integration_tests PRIVATE tessera_core)
   if(GTest_FOUND)

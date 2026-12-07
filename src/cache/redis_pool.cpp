@@ -30,7 +30,8 @@ std::unique_ptr<IRedisClient> RedisConnectionPool::CreateClient() {
     return std::make_unique<MockRedisClient>();
   }
 
-  auto client = std::make_unique<SocketRedisClient>(config_.host, config_.port);
+  auto client = std::make_unique<SocketRedisClient>(
+      config_.host, config_.port, std::chrono::milliseconds(2000), config_.password);
   if (!client->Connect()) {
     TESSERA_LOG_WARN("Failed to establish Redis connection to {}:{}", config_.host, config_.port);
     SetHealthy(false);

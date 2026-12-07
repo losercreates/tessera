@@ -49,6 +49,9 @@ services:
     environment:
       - REDIS_HOST=redis-stack
       - REDIS_PORT=6379
+      - REDIS_PASSWORD
+      - ONNX_MODEL_PATH
+      - ONNX_VOCAB_PATH
       - GATEWAY_PORT=50051
       - HTTP_PORT=8080
       - METRICS_PORT=9090

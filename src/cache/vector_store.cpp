@@ -112,7 +112,36 @@ bool RediSearchVectorStore::InitializeSchema() {
   PooledRedisConnection conn(*pool_);
   if (!conn.IsValid()) return false;
 
-  // FT.CREATE idx:semantic_cache ON HASH PREFIX 1 cache:semantic: SCHEMA prompt TEXT NOSTEM model TAG vector VECTOR HNSW 6 TYPE FLOAT32 DIM 384 DISTANCE_METRIC COSINE response TEXT NOSTEM created_at_ms NUMERIC
+  auto resp = conn->Command({
+      "FT.CREATE", index_name_,
+      "ON", "HASH",
+      "PREFIX", "1", key_prefix_,
+      "SCHEMA",
+      "prompt", "TEXT", "NOSTEM",
+      "model", "TAG",
+      "vector", "VECTOR", "HNSW", "6",
+      "TYPE", "FLOAT32",
+      "DIM", std::to_string(PromptEmbedding::kDimension),
+      "DISTANCE_METRIC", "COSINE",
+      "response", "TEXT", "NOSTEM",
+      "created_at_ms", "NUMERIC"
+  });
+
+  if (!resp) {
+    return false;
+  }
+
+  if (resp->IsError()) {
+    if (resp->str.find("Index already exists") != std::string::npos ||
+        resp->str.find("index already exists") != std::string::npos) {
+      schema_initialized_ = true;
+      return true;
+    }
+    TESSERA_LOG_WARN("RediSearchVectorStore FT.CREATE failed (failing open): {}", resp->str);
+    schema_initialized_ = false;
+    return false;
+  }
+
   schema_initialized_ = true;
   return true;
 }
@@ -120,7 +149,9 @@ bool RediSearchVectorStore::InitializeSchema() {
 SemanticLookupResult RediSearchVectorStore::Search(
     const PromptEmbedding& query_embedding,
     float min_similarity) {
+  auto start = std::chrono::steady_clock::now();
   SemanticLookupResult result;
+
   if (!IsHealthy() || pool_ == nullptr || !pool_->IsHealthy()) {
     return result;
   }
@@ -130,8 +161,77 @@ SemanticLookupResult RediSearchVectorStore::Search(
     return result;
   }
 
-  // Live RediSearch RESP search or fail-open fallback
-  return result;
+  auto raw_blob = query_embedding.ToBinaryBlob();
+  std::string vec_str(reinterpret_cast<const char*>(raw_blob.data()), raw_blob.size());
+
+  auto resp = conn->Command({
+      "FT.SEARCH", index_name_,
+      "*=>[KNN 1 @vector $vec AS score]",
+      "PARAMS", "2", "vec", vec_str,
+      "RETURN", "3", "prompt", "response", "model",
+      "SORTBY", "score",
+      "DIALECT", "2"
+  });
+
+  auto finish = [&]() -> SemanticLookupResult {
+    auto end = std::chrono::steady_clock::now();
+    result.latency_ms = std::chrono::duration<double, std::milli>(end - start).count();
+    return result;
+  };
+
+  if (!resp || resp->IsError() || !resp->IsArray() || resp->array.size() < 3) {
+    return finish();
+  }
+
+  if (resp->array[0].IsInteger() && resp->array[0].integer <= 0) {
+    return finish();
+  }
+
+  const auto& fields = resp->array[2];
+  if (!fields.IsArray()) {
+    return finish();
+  }
+
+  std::string matched_prompt;
+  std::string serialized_response;
+  std::optional<float> distance;
+
+  for (size_t i = 0; i + 1 < fields.array.size(); i += 2) {
+    if (!fields.array[i].IsString() || !fields.array[i + 1].IsString()) {
+      continue;
+    }
+    const std::string& field_name = fields.array[i].str;
+    const std::string& field_val = fields.array[i + 1].str;
+
+    if (field_name == "prompt") {
+      matched_prompt = field_val;
+    } else if (field_name == "response") {
+      serialized_response = field_val;
+    } else if (field_name == "score" || field_name == "__vector_score") {
+      try {
+        distance = std::stof(field_val);
+      } catch (...) {
+        distance = std::nullopt;
+      }
+    }
+  }
+
+  if (!distance.has_value() || serialized_response.empty()) {
+    return finish();
+  }
+
+  float similarity = 1.0f - *distance;
+  result.similarity = similarity;
+  if (similarity >= min_similarity) {
+    auto deserialized = ExactCacheService::DeserializeResponse(serialized_response);
+    if (deserialized.has_value()) {
+      result.hit = true;
+      result.matched_prompt = std::move(matched_prompt);
+      result.response = std::move(*deserialized);
+    }
+  }
+
+  return finish();
 }
 
 bool RediSearchVectorStore::Store(const SemanticCacheRecord& record) {
@@ -144,7 +244,31 @@ bool RediSearchVectorStore::Store(const SemanticCacheRecord& record) {
 
   std::string key = key_prefix_ + record.id;
   std::string serialized_resp = ExactCacheService::SerializeResponse(record.response);
-  return conn->Set(key, serialized_resp, record.ttl_seconds);
+  auto raw_blob = record.embedding.ToBinaryBlob();
+  std::string vector_blob(reinterpret_cast<const char*>(raw_blob.data()), raw_blob.size());
+  int64_t created_ms = record.created_at_ms > 0
+      ? record.created_at_ms
+      : std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+
+  auto resp = conn->Command({
+      "HSET", key,
+      "prompt", record.prompt,
+      "model", record.model,
+      "vector", vector_blob,
+      "response", serialized_resp,
+      "created_at_ms", std::to_string(created_ms)
+  });
+
+  if (!resp || resp->IsError()) {
+    return false;
+  }
+
+  if (record.ttl_seconds > 0) {
+    conn->Command({"EXPIRE", key, std::to_string(record.ttl_seconds)});
+  }
+
+  return true;
 }
 
 bool RediSearchVectorStore::IsHealthy() const noexcept {
@@ -156,7 +280,39 @@ void RediSearchVectorStore::SetHealthy(bool healthy) noexcept {
 }
 
 void RediSearchVectorStore::Clear() {
-  // Clear keys matching prefix
+  if (pool_ == nullptr || !pool_->IsHealthy()) return;
+  PooledRedisConnection conn(*pool_);
+  if (!conn.IsValid()) return;
+
+  std::string cursor = "0";
+  for (int iter = 0; iter < 1000; ++iter) {
+    auto resp = conn->Command({"SCAN", cursor, "MATCH", key_prefix_ + "*", "COUNT", "100"});
+    if (!resp || resp->IsError() || !resp->IsArray() || resp->array.size() < 2) {
+      break;
+    }
+    if (!resp->array[0].IsString()) {
+      break;
+    }
+    cursor = resp->array[0].str;
+
+    if (resp->array[1].IsArray() && !resp->array[1].array.empty()) {
+      std::vector<std::string> del_cmd;
+      del_cmd.reserve(1 + resp->array[1].array.size());
+      del_cmd.push_back("DEL");
+      for (const auto& k : resp->array[1].array) {
+        if (k.IsString()) {
+          del_cmd.push_back(k.str);
+        }
+      }
+      if (del_cmd.size() > 1) {
+        conn->Command(del_cmd);
+      }
+    }
+
+    if (cursor == "0") {
+      break;
+    }
+  }
 }
 
 }  // namespace tessera

@@ -2,7 +2,7 @@
 
 **Feature**: `012-real-semantic-data-plane`  
 **Date**: 2026-12-06  
-**Status**: Planned Validation Scenarios
+**Status**: Verified (ASan/UBSan Debug build, 4/4 CTest suites, `verify_metrics_format.sh`, `verify_ci_gates.py`, and Scenario 1 CLI checks passed)
 
 ---
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <optional>
 #include <vector>
@@ -10,6 +11,30 @@
 #include <atomic>
 
 namespace tessera {
+
+enum class RespType {
+  SimpleString,
+  Error,
+  Integer,
+  BulkString,
+  Null,
+  Array
+};
+
+struct RespValue {
+  RespType type{RespType::Null};
+  std::string str;
+  int64_t integer{0};
+  std::vector<RespValue> array;
+
+  [[nodiscard]] bool IsNull() const { return type == RespType::Null; }
+  [[nodiscard]] bool IsError() const { return type == RespType::Error; }
+  [[nodiscard]] bool IsArray() const { return type == RespType::Array; }
+  [[nodiscard]] bool IsInteger() const { return type == RespType::Integer; }
+  [[nodiscard]] bool IsString() const {
+    return type == RespType::SimpleString || type == RespType::BulkString;
+  }
+};
 
 class IRedisClient {
  public:
@@ -23,6 +48,13 @@ class IRedisClient {
   virtual std::optional<std::string> Get(const std::string& key) = 0;
   virtual bool Set(const std::string& key, const std::string& value, uint32_t ttl_seconds = 0) = 0;
   virtual bool Del(const std::string& key) = 0;
+
+  // Execute an arbitrary Redis command and return decoded RESP2 value.
+  // Default returns std::nullopt so in-memory mocks exercise fail-open paths cleanly.
+  virtual std::optional<RespValue> Command(const std::vector<std::string>& args) {
+    (void)args;
+    return std::nullopt;
+  }
 
   // Execute atomic rate limiter Lua script
   // Returns: {allowed (0 or 1), remaining_tokens, retry_after_ms}
@@ -113,7 +145,11 @@ class MockRedisClient : public IRedisClient {
 // Real socket-based Redis client speaking Redis Serialization Protocol (RESP)
 class SocketRedisClient : public IRedisClient {
  public:
-  SocketRedisClient(std::string host, uint16_t port, std::chrono::milliseconds timeout = std::chrono::milliseconds(2000));
+  SocketRedisClient(
+      std::string host,
+      uint16_t port,
+      std::chrono::milliseconds timeout = std::chrono::milliseconds(2000),
+      std::string password = "");
   ~SocketRedisClient() override;
 
   bool Connect() override;
@@ -124,6 +160,7 @@ class SocketRedisClient : public IRedisClient {
   std::optional<std::string> Get(const std::string& key) override;
   bool Set(const std::string& key, const std::string& value, uint32_t ttl_seconds = 0) override;
   bool Del(const std::string& key) override;
+  std::optional<RespValue> Command(const std::vector<std::string>& args) override;
 
   std::vector<int64_t> EvalRateLimitLua(
       const std::string& key,
@@ -132,14 +169,21 @@ class SocketRedisClient : public IRedisClient {
       double fill_rate,
       uint32_t ttl_seconds) override;
 
+  static std::string ComputeSha1Hex(const std::string& input);
+
  private:
+  bool EnsureConnected();
   bool SendCommand(const std::vector<std::string>& args);
-  std::string ReadLine();
-  std::optional<std::string> ReadBulkString();
+  bool EnsureBuffered(size_t min_bytes);
+  std::optional<std::string> ReadLine();
+  std::optional<std::string> ReadExact(size_t len);
+  std::optional<RespValue> ReadRespValue(int depth = 0);
 
   std::string host_;
   uint16_t port_;
   std::chrono::milliseconds timeout_;
+  std::string password_;
+  std::string rate_limit_sha1_;
   int socket_fd_{-1};
   bool connected_{false};
   std::string read_buffer_;

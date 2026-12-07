@@ -97,3 +97,40 @@ TEST(RedisConnectionPoolTest, ConcurrentPoolAcquisitions) {
   EXPECT_GT(successful_ops.load(), 0u);
 }
 
+TEST(RespValueTest, PredicatesAndDefaults) {
+  RespValue null_val;
+  EXPECT_TRUE(null_val.IsNull());
+  EXPECT_FALSE(null_val.IsError());
+  EXPECT_FALSE(null_val.IsString());
+  EXPECT_FALSE(null_val.IsArray());
+  EXPECT_FALSE(null_val.IsInteger());
+
+  RespValue err_val;
+  err_val.type = RespType::Error;
+  err_val.str = "NOSCRIPT No matching script";
+  EXPECT_TRUE(err_val.IsError());
+  EXPECT_FALSE(err_val.IsString());
+
+  RespValue bulk_val;
+  bulk_val.type = RespType::BulkString;
+  bulk_val.str = std::string("a\0b\r\nc", 6);
+  EXPECT_TRUE(bulk_val.IsString());
+  EXPECT_EQ(bulk_val.str.size(), 6u);
+
+  RespValue arr_val;
+  arr_val.type = RespType::Array;
+  arr_val.array.push_back(bulk_val);
+  arr_val.array.push_back(null_val);
+  EXPECT_TRUE(arr_val.IsArray());
+  EXPECT_EQ(arr_val.array.size(), 2u);
+  EXPECT_TRUE(arr_val.array[1].IsNull());
+}
+
+TEST(RespValueTest, Sha1DigestFormatAndMockCommandFailOpen) {
+  std::string sha = SocketRedisClient::ComputeSha1Hex("return 1");
+  EXPECT_EQ(sha.size(), 40u);
+
+  MockRedisClient mock;
+  EXPECT_FALSE(mock.Command({"FT.INFO", "idx:semantic_cache"}).has_value());
+}
+

@@ -12,6 +12,7 @@ namespace tessera {
 struct RedisPoolConfig {
   std::string host{"127.0.0.1"};
   uint16_t port{6379};
+  std::string password{};
   size_t min_connections{2};
   size_t max_connections{16};
   std::chrono::milliseconds acquire_timeout{1000};

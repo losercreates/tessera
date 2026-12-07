@@ -7,9 +7,19 @@ namespace tessera {
 
 std::vector<EvaluationQuery> EvaluationDataset::GenerateDataset(
     size_t total_queries,
-    double paraphrase_ratio) {
+    double paraphrase_ratio,
+    double negative_ratio) {
   size_t paraphrase_count = static_cast<size_t>(static_cast<double>(total_queries) * paraphrase_ratio);
-  size_t base_count = total_queries - paraphrase_count;
+  size_t negative_count = static_cast<size_t>(static_cast<double>(total_queries) * negative_ratio);
+  if (paraphrase_count + negative_count > total_queries) {
+    negative_count = total_queries - paraphrase_count;
+  }
+  size_t base_count = total_queries - paraphrase_count - negative_count;
+  if (base_count == 0 && total_queries > 0) {
+    base_count = 1;
+    if (paraphrase_count > 0) paraphrase_count--;
+    else if (negative_count > 0) negative_count--;
+  }
 
   std::vector<EvaluationQuery> dataset;
   dataset.reserve(total_queries);
@@ -115,9 +125,50 @@ std::vector<EvaluationQuery> EvaluationDataset::GenerateDataset(
       q.prompt = pair.paraphrase;
     }
     q.is_paraphrase = true;
+    q.is_negative = false;
     q.base_query_id = target_base_idx + 1;
     q.category = pair.category;
     q.expected_tier = "semantic"; // Should hit Tier 2 semantic cache!
+    dataset.push_back(std::move(q));
+  }
+
+  // 3. Generate distinct non-paraphrase negative queries (must miss cache)
+  const std::array<std::pair<std::string, std::string>, 10> negative_seeds = {{
+      {"What is the capital of France?", "geography"},
+      {"Tell me about Berlin in Germany.", "geography"},
+      {"Explain quantum physics and the speed of light.", "science"},
+      {"Where is Rome in Italy?", "geography"},
+      {"Give the name of the French city Paris.", "geography"},
+      {"What is Spain known for in Europe?", "geography"},
+      {"Tell me about Madrid and Spain.", "geography"},
+      {"Who can explain science about the world?", "science"},
+      {"Where are Germany and Italy in Europe?", "geography"},
+      {"What is a city known for quantum science?", "science"}
+  }};
+
+  const std::array<const char*, 20> vocab_modifiers = {
+      "france", "paris", "germany", "berlin", "spain",
+      "madrid", "italy", "rome", "quantum", "physics",
+      "science", "europe", "country", "city", "world",
+      "light", "speed", "capital", "french", "history"
+  };
+
+  for (size_t i = 0; i < negative_count; ++i) {
+    const auto& seed = negative_seeds[i % negative_seeds.size()];
+    EvaluationQuery q;
+    q.id = static_cast<uint32_t>(base_count + paraphrase_count + i + 1);
+    if (i < negative_seeds.size()) {
+      q.prompt = seed.first;
+    } else {
+      const size_t m1 = (i / negative_seeds.size()) % vocab_modifiers.size();
+      const size_t m2 = (i / (negative_seeds.size() * vocab_modifiers.size())) % vocab_modifiers.size();
+      q.prompt = seed.first + " " + vocab_modifiers[m1] + " " + vocab_modifiers[m2];
+    }
+    q.is_paraphrase = false;
+    q.is_negative = true;
+    q.base_query_id = std::nullopt;
+    q.category = seed.second;
+    q.expected_tier = "upstream";
     dataset.push_back(std::move(q));
   }
 

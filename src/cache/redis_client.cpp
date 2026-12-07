@@ -6,7 +6,11 @@
 #include <netdb.h>
 #include <unistd.h>
 #include <poll.h>
+#include <openssl/evp.h>
+#include <array>
+#include <charconv>
 #include <cmath>
+#include <iomanip>
 #include <sstream>
 
 namespace tessera {
@@ -108,8 +112,81 @@ std::vector<int64_t> MockRedisClient::EvalRateLimitLua(
 // SocketRedisClient (RESP Protocol) Implementation
 // ==========================================
 
-SocketRedisClient::SocketRedisClient(std::string host, uint16_t port, std::chrono::milliseconds timeout)
-    : host_(std::move(host)), port_(port), timeout_(timeout) {}
+namespace {
+
+const std::string& RateLimitLuaScript() {
+  static const std::string kScript =
+      "local key = KEYS[1]\n"
+      "local requested = tonumber(ARGV[1])\n"
+      "local capacity = tonumber(ARGV[2])\n"
+      "local fill_rate = tonumber(ARGV[3])\n"
+      "local ttl = tonumber(ARGV[4])\n"
+      "local time = redis.call('TIME')\n"
+      "local now_ms = (tonumber(time[1]) * 1000) + math.floor(tonumber(time[2]) / 1000)\n"
+      "local data = redis.call('HMGET', key, 'tokens', 'last_refill_ms')\n"
+      "local current_tokens = capacity\n"
+      "local last_refill_ms = now_ms\n"
+      "if data[1] and data[2] then\n"
+      "    current_tokens = tonumber(data[1])\n"
+      "    last_refill_ms = tonumber(data[2])\n"
+      "    local elapsed_sec = math.max(0, (now_ms - last_refill_ms) / 1000.0)\n"
+      "    current_tokens = math.min(capacity, current_tokens + (elapsed_sec * fill_rate))\n"
+      "end\n"
+      "if current_tokens >= requested then\n"
+      "    current_tokens = current_tokens - requested\n"
+      "    redis.call('HMSET', key, 'tokens', tostring(current_tokens), 'last_refill_ms', tostring(now_ms))\n"
+      "    redis.call('EXPIRE', key, ttl)\n"
+      "    return { 1, math.floor(current_tokens), 0 }\n"
+      "else\n"
+      "    local needed = requested - current_tokens\n"
+      "    local retry_after_ms = math.ceil((needed / fill_rate) * 1000)\n"
+      "    redis.call('HMSET', key, 'tokens', tostring(current_tokens), 'last_refill_ms', tostring(now_ms))\n"
+      "    redis.call('EXPIRE', key, ttl)\n"
+      "    return { 0, math.floor(current_tokens), retry_after_ms }\n"
+      "end";
+  return kScript;
+}
+
+bool ParseInt64Strict(const std::string& s, int64_t& out) {
+  if (s.empty()) return false;
+  const char* begin = s.data();
+  const char* end = s.data() + s.size();
+  auto [ptr, ec] = std::from_chars(begin, end, out);
+  return ec == std::errc{} && ptr == end;
+}
+
+}  // namespace
+
+std::string SocketRedisClient::ComputeSha1Hex(const std::string& input) {
+  std::array<unsigned char, EVP_MAX_MD_SIZE> hash{};
+  unsigned int hash_len = 0;
+
+  EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+  if (!ctx) return "";
+  bool ok = EVP_DigestInit_ex(ctx, EVP_sha1(), nullptr) == 1 &&
+            EVP_DigestUpdate(ctx, input.data(), input.size()) == 1 &&
+            EVP_DigestFinal_ex(ctx, hash.data(), &hash_len) == 1;
+  EVP_MD_CTX_free(ctx);
+  if (!ok) return "";
+
+  std::ostringstream oss;
+  oss << std::hex << std::setfill('0');
+  for (unsigned int i = 0; i < hash_len; ++i) {
+    oss << std::setw(2) << static_cast<unsigned int>(hash[i]);
+  }
+  return oss.str();
+}
+
+SocketRedisClient::SocketRedisClient(
+    std::string host,
+    uint16_t port,
+    std::chrono::milliseconds timeout,
+    std::string password)
+    : host_(std::move(host)),
+      port_(port),
+      timeout_(timeout),
+      password_(std::move(password)),
+      rate_limit_sha1_(ComputeSha1Hex(RateLimitLuaScript())) {}
 
 SocketRedisClient::~SocketRedisClient() {
   Disconnect();
@@ -153,6 +230,19 @@ bool SocketRedisClient::Connect() {
   freeaddrinfo(res);
   connected_ = true;
   read_buffer_.clear();
+
+  if (!password_.empty()) {
+    if (!SendCommand({"AUTH", password_})) {
+      return false;
+    }
+    auto auth_resp = ReadRespValue();
+    if (!auth_resp || auth_resp->IsError() ||
+        (auth_resp->type == RespType::SimpleString && auth_resp->str != "OK")) {
+      Disconnect();
+      return false;
+    }
+  }
+
   return true;
 }
 
@@ -165,80 +255,174 @@ void SocketRedisClient::Disconnect() {
   read_buffer_.clear();
 }
 
-bool SocketRedisClient::Ping() {
-  if (!Connect()) return false;
-  if (!SendCommand({"PING"})) return false;
-  std::string line = ReadLine();
-  return line == "+PONG";
+bool SocketRedisClient::EnsureConnected() {
+  return IsConnected() || Connect();
 }
 
 bool SocketRedisClient::SendCommand(const std::vector<std::string>& args) {
-  if (!IsConnected() && !Connect()) return false;
+  if (!IsConnected()) return false;
 
-  std::ostringstream oss;
-  oss << "*" << args.size() << "\r\n";
+  std::string cmd = "*" + std::to_string(args.size()) + "\r\n";
   for (const auto& arg : args) {
-    oss << "$" << arg.size() << "\r\n" << arg << "\r\n";
+    cmd += "$" + std::to_string(arg.size()) + "\r\n";
+    cmd.append(arg);
+    cmd += "\r\n";
   }
 
-  std::string cmd = oss.str();
-  ssize_t sent = send(socket_fd_, cmd.data(), cmd.size(), MSG_NOSIGNAL);
-  if (sent < 0 || static_cast<size_t>(sent) != cmd.size()) {
-    Disconnect();
-    return false;
+  size_t total_sent = 0;
+  while (total_sent < cmd.size()) {
+    ssize_t sent = send(socket_fd_, cmd.data() + total_sent, cmd.size() - total_sent, MSG_NOSIGNAL);
+    if (sent <= 0) {
+      Disconnect();
+      return false;
+    }
+    total_sent += static_cast<size_t>(sent);
   }
   return true;
 }
 
-std::string SocketRedisClient::ReadLine() {
-  std::string line;
-  char ch = 0;
-  while (true) {
-    ssize_t n = recv(socket_fd_, &ch, 1, 0);
+bool SocketRedisClient::EnsureBuffered(size_t min_bytes) {
+  std::array<char, 4096> buf{};
+  while (read_buffer_.size() < min_bytes) {
+    ssize_t n = recv(socket_fd_, buf.data(), buf.size(), 0);
     if (n <= 0) {
       Disconnect();
-      return "";
+      return false;
     }
-    if (ch == '\r') {
-      char next = 0;
-      recv(socket_fd_, &next, 1, 0);  // Consume '\n'
-      break;
-    }
-    line += ch;
+    read_buffer_.append(buf.data(), static_cast<size_t>(n));
   }
-  return line;
+  return true;
 }
 
-std::optional<std::string> SocketRedisClient::ReadBulkString() {
-  std::string header = ReadLine();
-  if (header.empty() || header[0] != '$') {
-    return std::nullopt;
-  }
-
-  int len = std::stoi(header.substr(1));
-  if (len == -1) {
-    return std::nullopt;  // Key does not exist
-  }
-
-  std::string result(static_cast<size_t>(len), '\0');
-  size_t bytes_read = 0;
-  while (bytes_read < static_cast<size_t>(len)) {
-    ssize_t n = recv(socket_fd_, &result[bytes_read], static_cast<size_t>(len) - bytes_read, 0);
+std::optional<std::string> SocketRedisClient::ReadLine() {
+  std::array<char, 4096> buf{};
+  while (true) {
+    size_t pos = read_buffer_.find("\r\n");
+    if (pos != std::string::npos) {
+      std::string line = read_buffer_.substr(0, pos);
+      read_buffer_.erase(0, pos + 2);
+      return line;
+    }
+    ssize_t n = recv(socket_fd_, buf.data(), buf.size(), 0);
     if (n <= 0) {
       Disconnect();
       return std::nullopt;
     }
-    bytes_read += static_cast<size_t>(n);
+    read_buffer_.append(buf.data(), static_cast<size_t>(n));
+  }
+}
+
+std::optional<std::string> SocketRedisClient::ReadExact(size_t len) {
+  if (!EnsureBuffered(len)) return std::nullopt;
+  std::string out = read_buffer_.substr(0, len);
+  read_buffer_.erase(0, len);
+  return out;
+}
+
+std::optional<RespValue> SocketRedisClient::ReadRespValue(int depth) {
+  if (depth > 16) {
+    Disconnect();
+    return std::nullopt;
   }
 
-  char crlf[2];
-  recv(socket_fd_, crlf, 2, 0);  // Consume trailing \r\n
-  return result;
+  auto line = ReadLine();
+  if (!line || line->empty()) {
+    return std::nullopt;
+  }
+
+  char prefix = (*line)[0];
+  std::string payload = line->substr(1);
+
+  switch (prefix) {
+    case '+': {
+      RespValue val;
+      val.type = RespType::SimpleString;
+      val.str = std::move(payload);
+      return val;
+    }
+    case '-': {
+      RespValue val;
+      val.type = RespType::Error;
+      val.str = std::move(payload);
+      return val;
+    }
+    case ':': {
+      int64_t num = 0;
+      if (!ParseInt64Strict(payload, num)) {
+        Disconnect();
+        return std::nullopt;
+      }
+      RespValue val;
+      val.type = RespType::Integer;
+      val.integer = num;
+      return val;
+    }
+    case '$': {
+      int64_t len = 0;
+      if (!ParseInt64Strict(payload, len)) {
+        Disconnect();
+        return std::nullopt;
+      }
+      if (len < 0) {
+        RespValue val;
+        val.type = RespType::Null;
+        return val;
+      }
+      auto data = ReadExact(static_cast<size_t>(len));
+      auto crlf = ReadExact(2);
+      if (!data || !crlf || *crlf != "\r\n") {
+        Disconnect();
+        return std::nullopt;
+      }
+      RespValue val;
+      val.type = RespType::BulkString;
+      val.str = std::move(*data);
+      return val;
+    }
+    case '*': {
+      int64_t count = 0;
+      if (!ParseInt64Strict(payload, count)) {
+        Disconnect();
+        return std::nullopt;
+      }
+      if (count < 0) {
+        RespValue val;
+        val.type = RespType::Null;
+        return val;
+      }
+      RespValue val;
+      val.type = RespType::Array;
+      val.array.reserve(static_cast<size_t>(count));
+      for (int64_t i = 0; i < count; ++i) {
+        auto elem = ReadRespValue(depth + 1);
+        if (!elem) return std::nullopt;
+        val.array.push_back(std::move(*elem));
+      }
+      return val;
+    }
+    default:
+      Disconnect();
+      return std::nullopt;
+  }
+}
+
+std::optional<RespValue> SocketRedisClient::Command(const std::vector<std::string>& args) {
+  if (!EnsureConnected()) return std::nullopt;
+  if (!SendCommand(args)) return std::nullopt;
+  return ReadRespValue();
+}
+
+bool SocketRedisClient::Ping() {
+  auto resp = Command({"PING"});
+  return resp && !resp->IsError() && resp->IsString() && resp->str == "PONG";
 }
 
 std::optional<std::string> SocketRedisClient::Get(const std::string& key) {
-  if (!SendCommand({"GET", key})) return std::nullopt;
-  return ReadBulkString();
+  auto resp = Command({"GET", key});
+  if (!resp || resp->IsNull() || resp->IsError() || !resp->IsString()) {
+    return std::nullopt;
+  }
+  return resp->str;
 }
 
 bool SocketRedisClient::Set(const std::string& key, const std::string& value, uint32_t ttl_seconds) {
@@ -248,16 +432,13 @@ bool SocketRedisClient::Set(const std::string& key, const std::string& value, ui
   } else {
     cmd = {"SET", key, value};
   }
-
-  if (!SendCommand(cmd)) return false;
-  std::string resp = ReadLine();
-  return resp == "+OK";
+  auto resp = Command(cmd);
+  return resp && !resp->IsError() && resp->IsString() && resp->str == "OK";
 }
 
 bool SocketRedisClient::Del(const std::string& key) {
-  if (!SendCommand({"DEL", key})) return false;
-  std::string resp = ReadLine();
-  return !resp.empty() && resp[0] == ':';
+  auto resp = Command({"DEL", key});
+  return resp && !resp->IsError() && resp->IsInteger();
 }
 
 std::vector<int64_t> SocketRedisClient::EvalRateLimitLua(
@@ -266,69 +447,36 @@ std::vector<int64_t> SocketRedisClient::EvalRateLimitLua(
     double capacity,
     double fill_rate,
     uint32_t ttl_seconds) {
-  static const std::string lua_script =
-      "local key = KEYS[1]\n"
-      "local requested = tonumber(ARGV[1])\n"
-      "local capacity = tonumber(ARGV[2])\n"
-      "local fill_rate = tonumber(ARGV[3])\n"
-      "local ttl = tonumber(ARGV[4])\n"
-      "local time = redis.call('TIME')\n"
-      "local now_ms = (tonumber(time[1]) * 1000) + math.floor(tonumber(time[2]) / 1000)\n"
-      "local data = redis.call('HMGET', key, 'tokens', 'last_refill_ms')\n"
-      "local current_tokens = capacity\n"
-      "local last_refill_ms = now_ms\n"
-      "if data[1] and data[2] then\n"
-      "    current_tokens = tonumber(data[1])\n"
-      "    last_refill_ms = tonumber(data[2])\n"
-      "    local elapsed_sec = math.max(0, (now_ms - last_refill_ms) / 1000.0)\n"
-      "    current_tokens = math.min(capacity, current_tokens + (elapsed_sec * fill_rate))\n"
-      "end\n"
-      "if current_tokens >= requested then\n"
-      "    current_tokens = current_tokens - requested\n"
-      "    redis.call('HMSET', key, 'tokens', tostring(current_tokens), 'last_refill_ms', tostring(now_ms))\n"
-      "    redis.call('EXPIRE', key, ttl)\n"
-      "    return { 1, math.floor(current_tokens), 0 }\n"
-      "else\n"
-      "    local needed = requested - current_tokens\n"
-      "    local retry_after_ms = math.ceil((needed / fill_rate) * 1000)\n"
-      "    redis.call('HMSET', key, 'tokens', tostring(current_tokens), 'last_refill_ms', tostring(now_ms))\n"
-      "    redis.call('EXPIRE', key, ttl)\n"
-      "    return { 0, math.floor(current_tokens), retry_after_ms }\n"
-      "end";
+  const std::string req_str = std::to_string(requested);
+  const std::string cap_str = std::to_string(capacity);
+  const std::string rate_str = std::to_string(fill_rate);
+  const std::string ttl_str = std::to_string(ttl_seconds);
 
-  std::vector<std::string> cmd = {
-      "EVAL", lua_script, "1", key,
-      std::to_string(requested),
-      std::to_string(capacity),
-      std::to_string(fill_rate),
-      std::to_string(ttl_seconds)
-  };
-
-  if (!SendCommand(cmd)) {
-    return {1, static_cast<int64_t>(capacity), 0};  // fail-open on network error
+  std::optional<RespValue> resp;
+  if (!rate_limit_sha1_.empty()) {
+    resp = Command({"EVALSHA", rate_limit_sha1_, "1", key, req_str, cap_str, rate_str, ttl_str});
   }
 
-  // Parse RESP Array response: *3\r\n:1\r\n:29\r\n:0\r\n
-  std::string header = ReadLine();
-  if (header.empty() || header[0] != '*') {
-    return {1, static_cast<int64_t>(capacity), 0};
+  if (!resp || (resp->IsError() && resp->str.find("NOSCRIPT") != std::string::npos)) {
+    resp = Command({"EVAL", RateLimitLuaScript(), "1", key, req_str, cap_str, rate_str, ttl_str});
   }
 
-  int count = std::stoi(header.substr(1));
+  if (!resp || !resp->IsArray() || resp->array.size() < 3) {
+    return {1, static_cast<int64_t>(capacity), 0};  // fail-open on network/protocol error
+  }
+
   std::vector<int64_t> results;
-  for (int i = 0; i < count; ++i) {
-    std::string item = ReadLine();
-    if (!item.empty() && item[0] == ':') {
-      results.push_back(std::stoll(item.substr(1)));
+  results.reserve(resp->array.size());
+  for (const auto& item : resp->array) {
+    if (item.IsInteger()) {
+      results.push_back(item.integer);
+    } else if (item.IsString()) {
+      int64_t parsed = 0;
+      results.push_back(ParseInt64Strict(item.str, parsed) ? parsed : 0);
     } else {
       results.push_back(0);
     }
   }
-
-  if (results.size() < 3) {
-    return {1, static_cast<int64_t>(capacity), 0};
-  }
-
   return results;
 }
 
