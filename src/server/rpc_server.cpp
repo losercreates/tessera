@@ -183,8 +183,8 @@ class GrpcCompletionCall : public GrpcCallTag {
         Status auth_st = (*on_auth_)(rctx);
         if (!auth_st.ok()) {
           state_ = State::FINISH;
-          responder_.Finish(
-              pb_resp_, grpc::Status(ToGrpcStatusCode(auth_st.code), auth_st.message), this);
+          responder_.FinishWithError(
+              grpc::Status(ToGrpcStatusCode(auth_st.code), auth_st.message), this);
           return;
         }
       }
@@ -233,13 +233,16 @@ class GrpcCompletionCall : public GrpcCallTag {
               u->set_completion_tokens(resp.usage.completion_tokens);
               u->set_total_tokens(resp.usage.total_tokens);
 
-              grpc::Status grpc_status = status.ok()
-                  ? grpc::Status::OK
-                  : grpc::Status(ToGrpcStatusCode(status.code), status.message);
-              responder_.Finish(pb_resp_, grpc_status, this);
+              if (status.ok()) {
+                responder_.Finish(pb_resp_, grpc::Status::OK, this);
+              } else {
+                responder_.FinishWithError(
+                    grpc::Status(ToGrpcStatusCode(status.code), status.message), this);
+              }
             });
       } else {
-        responder_.Finish(pb_resp_, grpc::Status(grpc::StatusCode::INTERNAL, "No backend handler"), this);
+        responder_.FinishWithError(
+            grpc::Status(grpc::StatusCode::INTERNAL, "No backend handler"), this);
       }
       return;
     }

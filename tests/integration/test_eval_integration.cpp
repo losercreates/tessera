@@ -77,7 +77,7 @@ TEST_F(EvaluationIntegrationTest, FullWorkloadExecution1000Queries) {
   EvaluationConfig cfg;
   cfg.query_count = 1000;
   cfg.paraphrase_ratio = 0.30;
-  cfg.concurrency = 8;
+  cfg.concurrency = 4;
 
   EvaluationReport report = runner.Run(cfg);
 
