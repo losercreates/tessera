@@ -20,22 +20,20 @@ SemanticLookupResult MockVectorIndex::Search(
     return result;
   }
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::shared_lock<std::shared_mutex> lock(mutex_);
   auto now = std::chrono::steady_clock::now();
 
   float best_similarity = -1.0f;
   const StoredItem* best_item = nullptr;
 
-  for (auto it = items_.begin(); it != items_.end(); ) {
-    if (it->has_ttl && now >= it->expires_at) {
-      it = items_.erase(it);
-    } else {
-      float sim = PromptEmbedding::CosineSimilarity(query_embedding, it->record.embedding);
-      if (sim > best_similarity) {
-        best_similarity = sim;
-        best_item = &(*it);
-      }
-      ++it;
+  for (const auto& item : items_) {
+    if (item.has_ttl && now >= item.expires_at) {
+      continue;
+    }
+    float sim = PromptEmbedding::CosineSimilarity(query_embedding, item.record.embedding);
+    if (sim > best_similarity) {
+      best_similarity = sim;
+      best_item = &item;
     }
   }
 
@@ -63,7 +61,11 @@ SemanticLookupResult MockVectorIndex::Search(
 bool MockVectorIndex::Store(const SemanticCacheRecord& record) {
   if (!is_healthy_) return false;
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  auto now = std::chrono::steady_clock::now();
+  std::erase_if(items_, [&](const StoredItem& entry) {
+    return entry.has_ttl && now >= entry.expires_at;
+  });
   StoredItem item;
   item.record = record;
   if (record.ttl_seconds > 0) {
@@ -86,12 +88,12 @@ bool MockVectorIndex::Store(const SemanticCacheRecord& record) {
 }
 
 void MockVectorIndex::Clear() {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::shared_mutex> lock(mutex_);
   items_.clear();
 }
 
 size_t MockVectorIndex::Size() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::shared_lock<std::shared_mutex> lock(mutex_);
   return items_.size();
 }
 

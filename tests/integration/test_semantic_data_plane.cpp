@@ -409,7 +409,10 @@ TEST(SemanticDataPlaneTest, RediSearchVectorStoreHnswLifecycleAndFailOpen) {
       .message = ChatMessage{.role = "assistant", .content = "Caching by vector similarity."}
   });
   ASSERT_TRUE(store.Store(rec));
-  EXPECT_EQ(hashes["cache:semantic:item-1"].ttl, 120u);
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    EXPECT_EQ(hashes["cache:semantic:item-1"].ttl, 120u);
+  }
 
   // 3. Cosine similarity hit and threshold miss
   auto hit = store.Search(emb, 0.95f);

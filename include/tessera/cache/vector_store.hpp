@@ -7,6 +7,7 @@
 #include <memory>
 #include <vector>
 #include <mutex>
+#include <shared_mutex>
 #include <optional>
 #include <atomic>
 #include <chrono>
@@ -71,7 +72,7 @@ class MockVectorIndex : public ISemanticCacheStore {
     bool has_ttl{false};
   };
 
-  mutable std::mutex mutex_;
+  mutable std::shared_mutex mutex_;
   std::vector<StoredItem> items_;
   bool is_healthy_{true};
 };

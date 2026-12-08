@@ -55,9 +55,11 @@ PromptEmbedding PromptEmbedding::FromBinaryBlob(std::span<const uint8_t> blob) {
 
 float PromptEmbedding::CosineSimilarity(const PromptEmbedding& a, const PromptEmbedding& b) {
   double dot = 0.0;
-  size_t n = std::min(a.values.size(), b.values.size());
+  const size_t n = std::min(a.values.size(), b.values.size());
+  const float* pa = a.values.data();
+  const float* pb = b.values.data();
   for (size_t i = 0; i < n; ++i) {
-    dot += static_cast<double>(a.values[i]) * static_cast<double>(b.values[i]);
+    dot += static_cast<double>(pa[i]) * static_cast<double>(pb[i]);
   }
   return std::clamp(static_cast<float>(dot), -1.0f, 1.0f);
 }

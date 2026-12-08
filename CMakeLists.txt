@@ -208,6 +208,7 @@ if(BUILD_TESTS)
     target_link_libraries(integration_tests PRIVATE GTest::gtest GTest::gtest_main)
   endif()
   add_test(NAME integration_tests COMMAND integration_tests)
+  set_tests_properties(integration_tests PROPERTIES RUN_SERIAL TRUE)
 
   # Rate Limit Concurrency Test (200 threads)
   add_executable(ratelimit_concurrency_test

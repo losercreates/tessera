@@ -202,8 +202,10 @@ EvaluationReport EvaluationRunner::Run(const EvaluationConfig& config) {
 
     // Phase 1: Base queries
     execute_range(0, base_count);
-    // Phase 2: Paraphrased queries
-    execute_range(base_count, dataset.size());
+    // Phase 2: Paraphrased queries (pure read-only semantic cache lookups)
+    execute_range(base_count, base_count + paraphrase_count);
+    // Phase 3: Negative non-paraphrase queries (precision check)
+    execute_range(base_count + paraphrase_count, dataset.size());
   }
 
   auto wall_end = std::chrono::high_resolution_clock::now();
