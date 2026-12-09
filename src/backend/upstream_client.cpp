@@ -371,22 +371,32 @@ UpstreamResponse HttpUpstreamClient::Execute(const UpstreamRequest& request) {
     return ParseOpenAIResponse(502, "{\"error\":{\"message\":\"DNS resolution failed for upstream host\"}}", 0.0);
   }
 
-  ScopedFd fd(::socket(res->ai_family, res->ai_socktype, res->ai_protocol));
-  if (fd.fd < 0) {
-    ::freeaddrinfo(res);
-    return ParseOpenAIResponse(502, "{\"error\":{\"message\":\"Socket creation failed\"}}", 0.0);
+  ScopedFd fd(-1);
+  bool socket_created = false;
+  for (struct addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+    ScopedFd candidate(::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol));
+    if (candidate.fd < 0) {
+      continue;
+    }
+    socket_created = true;
+    struct timeval tv{15, 0};
+    ::setsockopt(candidate.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(candidate.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (::connect(candidate.fd, rp->ai_addr, rp->ai_addrlen) == 0) {
+      fd.fd = candidate.fd;
+      candidate.fd = -1;
+      break;
+    }
   }
+  ::freeaddrinfo(res);
 
-  struct timeval tv{15, 0};
-  ::setsockopt(fd.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  ::setsockopt(fd.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-  if (::connect(fd.fd, res->ai_addr, res->ai_addrlen) < 0) {
-    ::freeaddrinfo(res);
+  if (fd.fd < 0) {
+    if (!socket_created) {
+      return ParseOpenAIResponse(502, "{\"error\":{\"message\":\"Socket creation failed\"}}", 0.0);
+    }
     TESSERA_LOG_ERROR("TCP connection timed out to upstream {}:{}", host, port);
     return ParseOpenAIResponse(504, "{\"error\":{\"message\":\"TCP connection timed out\"}}", 0.0);
   }
-  ::freeaddrinfo(res);
 
   std::string req_json = SerializeOpenAIRequest(request);
   std::ostringstream req;
