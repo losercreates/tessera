@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "tessera/backend/upstream_client.hpp"
+#include "tessera/common/correlation.hpp"
 #include "tessera/common/json.hpp"
 #include <string>
 
@@ -182,4 +183,26 @@ TEST(JsonTest, UpstreamSerializeAndParseHandlesEscapesDecoysAndErrors) {
       HttpUpstreamClient::ParseOpenAIResponse(503, "<html><body>503 Service Unavailable</body></html>", 2.0);
   EXPECT_EQ(err_html.status_code, 503);
   EXPECT_NE(err_html.error_message.find("503"), std::string::npos);
+}
+
+TEST(TraceContextTest, ParsesValidTraceparentAndRejectsMalformed) {
+  TraceContext ctx;
+  ASSERT_TRUE(TraceContext::ParseTraceparent(
+      "00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01", &ctx));
+  EXPECT_EQ(ctx.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
+  EXPECT_EQ(ctx.span_id, "00f067aa0ba902b7");
+  EXPECT_EQ(ctx.trace_flags, "01");
+  EXPECT_EQ(ctx.traceparent, "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+
+  // Reject all-zero trace_id, bad version, or CRLF injection
+  EXPECT_FALSE(TraceContext::ParseTraceparent(
+      "00-00000000000000000000000000000000-00f067aa0ba902b7-01", &ctx));
+  EXPECT_FALSE(TraceContext::ParseTraceparent(
+      "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", &ctx));
+  EXPECT_FALSE(TraceContext::ParseTraceparent(
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\nEvil: 1", &ctx));
+
+  TraceContext generated = TraceContext::ParseOrGenerate("invalid");
+  EXPECT_EQ(generated.traceparent.size(), 55u);
+  EXPECT_TRUE(TraceContext::ParseTraceparent(generated.traceparent, nullptr));
 }

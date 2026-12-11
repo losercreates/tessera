@@ -1,5 +1,8 @@
 #include <gtest/gtest.h>
 #include "tessera/backend/mock_backend.hpp"
+#include "tessera/backend/upstream_client.hpp"
+#include <string>
+#include <vector>
 
 using namespace tessera;
 
@@ -48,5 +51,41 @@ TEST(MockEchoBackendTest, SimulatesFailureCorrectly) {
   EXPECT_FALSE(status.ok());
   EXPECT_EQ(status.code, StatusCode::UNAVAILABLE);
   EXPECT_EQ(status.message, "Service temporarily down");
+}
+
+TEST(MockEchoBackendTest, CompleteStreamSynthesizesSse) {
+  MockEchoBackend backend;
+  ChatCompletionRequest req;
+  req.model = "llama-3.3-70b";
+  req.stream = true;
+  req.messages.push_back(ChatMessage{.role = "user", .content = "Hello stream"});
+
+  std::vector<std::string> frames;
+  ChatCompletionResponse summary;
+  Status st = backend.CompleteStream(
+      req,
+      [&](std::string_view frame) {
+        frames.emplace_back(frame);
+        return true;
+      },
+      &summary);
+
+  ASSERT_TRUE(st.ok());
+  ASSERT_EQ(frames.size(), 3u);
+  EXPECT_NE(frames[0].find("chat.completion.chunk"), std::string::npos);
+  EXPECT_NE(frames[1].find("finish_reason"), std::string::npos);
+  EXPECT_NE(frames[2].find("[DONE]"), std::string::npos);
+}
+
+TEST(HttpUpstreamClientPoolTest, DefaultPoolDiagnosticsAndConfig) {
+  UpstreamProviderConfig cfg;
+  cfg.name = "test-prov";
+  cfg.endpoint = "http://127.0.0.1:9/v1/chat/completions";
+  HttpUpstreamClient client(cfg);
+
+  EXPECT_EQ(client.IdleConnectionCount(), 0u);
+  EXPECT_EQ(client.PoolReuseCount(), 0u);
+  client.SetPoolConfig(4, std::chrono::seconds(10));
+  EXPECT_EQ(client.IdleConnectionCount(), 0u);
 }
 

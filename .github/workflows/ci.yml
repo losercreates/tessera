@@ -72,6 +72,13 @@ jobs:
         run: |
           ctest --test-dir build --output-on-failure --parallel $(nproc)
 
+      - name: Run Live Redis Stack Integration Verification
+        env:
+          TESSERA_LIVE_REDIS_HOST: "127.0.0.1"
+          TESSERA_LIVE_REDIS_PORT: "6379"
+        run: |
+          ./build/integration_tests --gtest_filter="StreamingPoolObservabilityTest.LiveRedisStack*" || ./build/integration_tests
+
       - name: Run High-Concurrency Load Test (500 clients)
         run: |
           ./build/concurrency_test

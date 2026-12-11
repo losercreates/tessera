@@ -4,6 +4,7 @@
 #include "tessera/cache/redis_pool.hpp"
 #include "tessera/common/types.hpp"
 #include <string>
+#include <string_view>
 #include <memory>
 #include <vector>
 #include <mutex>
@@ -39,7 +40,8 @@ class ISemanticCacheStore {
 
   virtual SemanticLookupResult Search(
       const PromptEmbedding& query_embedding,
-      float min_similarity = 0.95f) = 0;
+      float min_similarity = 0.95f,
+      std::string_view model_filter = "") = 0;
 
   virtual bool Store(const SemanticCacheRecord& record) = 0;
 
@@ -55,7 +57,8 @@ class MockVectorIndex : public ISemanticCacheStore {
 
   SemanticLookupResult Search(
       const PromptEmbedding& query_embedding,
-      float min_similarity = 0.95f) override;
+      float min_similarity = 0.95f,
+      std::string_view model_filter = "") override;
 
   bool Store(const SemanticCacheRecord& record) override;
 
@@ -89,7 +92,10 @@ class RediSearchVectorStore : public ISemanticCacheStore {
 
   SemanticLookupResult Search(
       const PromptEmbedding& query_embedding,
-      float min_similarity = 0.95f) override;
+      float min_similarity = 0.95f,
+      std::string_view model_filter = "") override;
+
+  static std::string EscapeRediSearchTag(std::string_view tag);
 
   bool Store(const SemanticCacheRecord& record) override;
 

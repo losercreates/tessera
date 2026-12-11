@@ -113,6 +113,10 @@ class SocketHttpResponseWriter : public HttpResponseWriter {
     return SendAllFd(fd_, frame);
   }
 
+  bool WriteRawSse(std::string_view raw_sse_frame) override {
+    return SendAllFd(fd_, raw_sse_frame);
+  }
+
   [[nodiscard]] bool HeadersSent() const noexcept { return headers_sent_; }
 
  private:

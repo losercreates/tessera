@@ -37,6 +37,10 @@ class CascadeRouter : public ICompletionBackend {
   }
 
   Status Complete(const ChatCompletionRequest& request, ChatCompletionResponse* response) override;
+  Status CompleteStream(
+      const ChatCompletionRequest& request,
+      const StreamChunkCallback& on_chunk,
+      ChatCompletionResponse* summary_response = nullptr) override;
 
   [[nodiscard]] std::string_view Name() const noexcept override {
     return "CascadeRouter";
@@ -58,6 +62,10 @@ class CascadeRouter : public ICompletionBackend {
   void ResetStats();
 
  private:
+  Status ExecuteCascade(
+      const ChatCompletionRequest& request,
+      ChatCompletionResponse* response,
+      const StreamChunkCallback* on_chunk);
   std::vector<CascadeTarget> targets_;
   std::string route_id_;
   std::shared_ptr<DistributedRateLimiter> rate_limiter_;

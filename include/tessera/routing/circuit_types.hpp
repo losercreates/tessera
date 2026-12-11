@@ -64,6 +64,8 @@ struct UpstreamRequest {
   float temperature = 0.7f;
   uint32_t max_tokens = 1024;
   std::string correlation_id;
+  std::string traceparent;
+  bool stream{false};
   std::unordered_map<std::string, std::string> headers;
   std::chrono::milliseconds timeout{10000};
 };

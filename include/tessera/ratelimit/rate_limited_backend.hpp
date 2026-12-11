@@ -20,6 +20,10 @@ class RateLimitedBackend : public ICompletionBackend {
       ProviderResolver resolver = nullptr);
 
   Status Complete(const ChatCompletionRequest& request, ChatCompletionResponse* response) override;
+  Status CompleteStream(
+      const ChatCompletionRequest& request,
+      const StreamChunkCallback& on_chunk,
+      ChatCompletionResponse* summary_response = nullptr) override;
 
   [[nodiscard]] std::string_view Name() const noexcept override {
     return "RateLimitedBackend";

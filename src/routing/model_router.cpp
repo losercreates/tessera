@@ -123,6 +123,23 @@ Status ModelRouter::Complete(
   return cascade->Complete(request, response);
 }
 
+Status ModelRouter::CompleteStream(
+    const ChatCompletionRequest& request,
+    const StreamChunkCallback& on_chunk,
+    ChatCompletionResponse* summary_response) {
+  std::string remapped_model;
+  auto cascade = ResolveCascade(request.model, &remapped_model);
+  if (cascade == nullptr) {
+    return Status::InvalidArgument("Unknown or unmapped model identifier '" + request.model + "'");
+  }
+  if (!remapped_model.empty()) {
+    ChatCompletionRequest modified_req = request;
+    modified_req.model = remapped_model;
+    return cascade->CompleteStream(modified_req, on_chunk, summary_response);
+  }
+  return cascade->CompleteStream(request, on_chunk, summary_response);
+}
+
 std::vector<std::string> ModelRouter::GetRegisteredModels() const {
   std::vector<std::string> models;
   std::lock_guard<std::mutex> lock(mutex_);

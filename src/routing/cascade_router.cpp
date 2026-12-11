@@ -18,6 +18,21 @@ CascadeRouter::CascadeRouter(
 Status CascadeRouter::Complete(
     const ChatCompletionRequest& request,
     ChatCompletionResponse* response) {
+  return ExecuteCascade(request, response, nullptr);
+}
+
+Status CascadeRouter::CompleteStream(
+    const ChatCompletionRequest& request,
+    const StreamChunkCallback& on_chunk,
+    ChatCompletionResponse* summary_response) {
+  ChatCompletionResponse local_resp;
+  return ExecuteCascade(request, summary_response ? summary_response : &local_resp, &on_chunk);
+}
+
+Status CascadeRouter::ExecuteCascade(
+    const ChatCompletionRequest& request,
+    ChatCompletionResponse* response,
+    const StreamChunkCallback* on_chunk) {
   if (response == nullptr) {
     return Status::InvalidArgument("Response pointer cannot be null");
   }
@@ -106,9 +121,13 @@ Status CascadeRouter::Complete(
     req.temperature = request.temperature.value_or(0.7f);
     req.max_tokens = request.max_tokens.value_or(1024);
     req.correlation_id = request.correlation_id;
+    req.traceparent = request.traceparent;
+    req.stream = (on_chunk != nullptr);
 
     // 4. Execute upstream client
-    UpstreamResponse resp = target.client->Execute(req);
+    UpstreamResponse resp = (on_chunk != nullptr && *on_chunk)
+        ? target.client->ExecuteStream(req, *on_chunk)
+        : target.client->Execute(req);
 
     // Dynamic Telemetry attribution (only on actual upstream dispatches)
     TelemetryRegistry::Instance().RecordUpstreamLatency(prov_name, resp.latency_ms);

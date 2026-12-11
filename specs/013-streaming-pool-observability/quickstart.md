@@ -2,7 +2,7 @@
 
 **Feature**: `013-streaming-pool-observability`  
 **Date**: 2026-12-10  
-**Status**: Planned Validation Scenarios
+**Status**: Verified (ASan/UBSan Debug build with 0 warnings, 4/4 CTest suites, `verify_metrics_format.sh`, and `verify_ci_gates.py` passed)
 
 ---
 

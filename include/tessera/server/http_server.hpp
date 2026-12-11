@@ -41,6 +41,10 @@ class HttpResponseWriter {
       const std::vector<std::pair<std::string, std::string>>& extra_headers = {}) = 0;
 
   virtual bool WriteSseData(std::string_view data_payload) = 0;
+
+  virtual bool WriteRawSse(std::string_view raw_sse_frame) {
+    return WriteSseData(raw_sse_frame);
+  }
 };
 
 using HttpRequestHandler = std::function<void(const HttpRequest&, HttpResponseWriter&)>;

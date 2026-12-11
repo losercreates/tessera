@@ -48,27 +48,6 @@ std::string ExtractRetryAfterSeconds(std::string_view msg) {
   return std::to_string(secs);
 }
 
-std::vector<std::string_view> ChunkContentForSse(std::string_view text) {
-  std::vector<std::string_view> chunks;
-  if (text.empty()) {
-    return chunks;
-  }
-  constexpr size_t kTargetSlice = 16;
-  size_t pos = 0;
-  while (pos < text.size()) {
-    size_t next = std::min(text.size(), pos + kTargetSlice);
-    while (next < text.size() && text[next] != ' ' && (next - pos) < 32) {
-      ++next;
-    }
-    if (next < text.size() && text[next] == ' ') {
-      ++next;  // Keep trailing space attached cleanly to preserve exact reassembly
-    }
-    chunks.push_back(text.substr(pos, next - pos));
-    pos = next;
-  }
-  return chunks;
-}
-
 class InFlightGuard {
  public:
   explicit InFlightGuard(std::function<void()> on_release)
@@ -394,7 +373,7 @@ void GatewayServer::AppendCorsHeaders(
     headers.emplace_back("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     headers.emplace_back(
         "Access-Control-Allow-Headers",
-        "Authorization, Content-Type, Cache-Control, X-Correlation-Id");
+        "Authorization, Content-Type, Cache-Control, X-Correlation-Id, traceparent");
     headers.emplace_back("Access-Control-Max-Age", "86400");
   }
 }
@@ -664,6 +643,11 @@ void GatewayServer::HandleHttpRoute(
       std::string hdr_cid = req.Header("x-correlation-id");
       chat_req.correlation_id = hdr_cid.empty() ? CorrelationId::Generate() : std::move(hdr_cid);
     }
+    TraceContext trace_ctx = TraceContext::ParseOrGenerate(req.Header("traceparent"));
+    chat_req.traceparent = trace_ctx.traceparent;
+    AuthCheckResult auth_info = auth_registry_.AuthorizeHeader(req.Header("authorization"));
+    chat_req.tenant_id = auth_info.key_id.empty() ? "anonymous" : auth_info.key_id;
+
     std::string cache_ctrl = ToLowerCopy(req.Header("cache-control"));
     if (cache_ctrl.find("no-cache") != std::string::npos) {
       chat_req.no_cache = true;
@@ -675,6 +659,45 @@ void GatewayServer::HandleHttpRoute(
       return;
     }
 
+    auto req_start_tp = std::chrono::steady_clock::now();
+    if (chat_req.stream) {
+      std::vector<std::pair<std::string, std::string>> sse_headers = {
+          {"X-Correlation-Id", chat_req.correlation_id},
+      };
+      if (!chat_req.traceparent.empty()) {
+        sse_headers.emplace_back("traceparent", chat_req.traceparent);
+      }
+      AppendCorsHeaders(sse_headers, false);
+      if (!writer.BeginSseStream(sse_headers)) {
+        return;
+      }
+
+      if (backend_ == nullptr) {
+        writer.WriteSseData(json_codec::SerializeOpenAIError("No backend available", "internal_error"));
+        writer.WriteSseData("[DONE]");
+        return;
+      }
+
+      ChatCompletionResponse stream_summary;
+      Status stream_st = backend_->CompleteStream(
+          chat_req,
+          [&](std::string_view sse_chunk) -> bool {
+            return writer.WriteRawSse(sse_chunk);
+          },
+          &stream_summary);
+      double elapsed_ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - req_start_tp).count();
+      TelemetryRegistry::Instance().IncrementTenantRequestsTotal(
+          chat_req.model, chat_req.tenant_id, stream_st.ok() ? "200" : "502");
+      TelemetryRegistry::Instance().RecordModelLatency(
+          chat_req.model, chat_req.tenant_id, elapsed_ms);
+      if (!stream_st.ok()) {
+        writer.WriteSseData(json_codec::SerializeOpenAIError(stream_st.message, "upstream_error"));
+        writer.WriteSseData("[DONE]");
+      }
+      return;
+    }
+
     ChatCompletionResponse resp;
     Status exec_status = Status::OK();
     if (backend_ != nullptr) {
@@ -682,6 +705,13 @@ void GatewayServer::HandleHttpRoute(
     } else {
       exec_status = Status::Internal("No backend available to process completion");
     }
+
+    double elapsed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - req_start_tp).count();
+    TelemetryRegistry::Instance().IncrementTenantRequestsTotal(
+        chat_req.model, chat_req.tenant_id, exec_status.ok() ? "200" : "502");
+    TelemetryRegistry::Instance().RecordModelLatency(
+        chat_req.model, chat_req.tenant_id, elapsed_ms);
 
     if (!exec_status.ok()) {
       SendMappedHttpError(writer, exec_status, true);
@@ -705,44 +735,17 @@ void GatewayServer::HandleHttpRoute(
     if (!resp.cache_tier.empty()) {
       extra_headers.emplace_back("X-Tessera-Cache-Tier", resp.cache_tier);
     }
+    if (!chat_req.traceparent.empty()) {
+      extra_headers.emplace_back("traceparent", chat_req.traceparent);
+    }
     AppendCorsHeaders(extra_headers, false);
 
-    if (!chat_req.stream) {
-      writer.SendResponse(
-          200,
-          "OK",
-          "application/json",
-          json_codec::SerializeOpenAIChatResponse(resp),
-          extra_headers);
-      return;
-    }
-
-    if (!writer.BeginSseStream(extra_headers)) {
-      return;
-    }
-    if (!writer.WriteSseData(json_codec::SerializeOpenAISseChunk(resp, "assistant", "", ""))) {
-      return;
-    }
-
-    std::string_view full_content;
-    std::string_view finish_reason = "stop";
-    if (!resp.choices.empty()) {
-      full_content = resp.choices[0].message.content;
-      if (!resp.choices[0].finish_reason.empty()) {
-        finish_reason = resp.choices[0].finish_reason;
-      }
-    }
-
-    for (std::string_view slice : ChunkContentForSse(full_content)) {
-      if (!writer.WriteSseData(json_codec::SerializeOpenAISseChunk(resp, "", slice, ""))) {
-        return;
-      }
-    }
-
-    if (!writer.WriteSseData(json_codec::SerializeOpenAISseChunk(resp, "", "", finish_reason))) {
-      return;
-    }
-    writer.WriteSseData("[DONE]");
+    writer.SendResponse(
+        200,
+        "OK",
+        "application/json",
+        json_codec::SerializeOpenAIChatResponse(resp),
+        extra_headers);
     return;
   }
 

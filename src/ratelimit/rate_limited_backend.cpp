@@ -95,5 +95,30 @@ Status RateLimitedBackend::Complete(
   return inner_backend_->Complete(request, response);
 }
 
+Status RateLimitedBackend::CompleteStream(
+    const ChatCompletionRequest& request,
+    const StreamChunkCallback& on_chunk,
+    ChatCompletionResponse* summary_response) {
+  std::string provider;
+  if (resolver_) {
+    provider = resolver_(request.model);
+  }
+  if (provider.empty()) {
+    provider = ResolveProvider(request.model, default_provider_);
+  }
+  if (rate_limiter_ != nullptr) {
+    auto res = rate_limiter_->CheckAndConsume(provider);
+    if (!res.allowed) {
+      return Status::ResourceExhausted(
+          "Rate limit exceeded for provider '" + provider + "'. Retry after " +
+          std::to_string(res.retry_after_ms) + "ms");
+    }
+  }
+  if (inner_backend_ == nullptr) {
+    return Status::Internal("No inner backend configured in RateLimitedBackend");
+  }
+  return inner_backend_->CompleteStream(request, on_chunk, summary_response);
+}
+
 }  // namespace tessera
 

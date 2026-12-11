@@ -76,6 +76,8 @@ struct ChatCompletionRequest {
   std::optional<uint32_t> max_tokens{2048};
   bool stream{false};
   std::string correlation_id;
+  std::string traceparent;
+  std::string tenant_id;
   bool no_cache{false};
 
   // Approximate byte size of the request payload

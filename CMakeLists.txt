@@ -202,6 +202,7 @@ if(BUILD_TESTS)
     tests/integration/test_live_ingress.cpp
     tests/integration/test_security_hardening.cpp
     tests/integration/test_semantic_data_plane.cpp
+    tests/integration/test_streaming_pool_observability.cpp
   )
   target_link_libraries(integration_tests PRIVATE tessera_core)
   if(GTest_FOUND)

@@ -19,6 +19,10 @@ class CachedCompletionBackend : public ICompletionBackend {
       std::shared_ptr<TwoTierCacheService> two_tier_cache);
 
   Status Complete(const ChatCompletionRequest& request, ChatCompletionResponse* response) override;
+  Status CompleteStream(
+      const ChatCompletionRequest& request,
+      const StreamChunkCallback& on_chunk,
+      ChatCompletionResponse* summary_response = nullptr) override;
 
   [[nodiscard]] std::string_view Name() const noexcept override {
     return "CachedCompletionBackend";

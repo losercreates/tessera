@@ -41,7 +41,7 @@ SemanticLookupResult SemanticCacheService::Lookup(const ChatCompletionRequest& r
   auto start = std::chrono::steady_clock::now();
   PromptEmbedding query_emb = embedding_engine_->GenerateEmbedding(prompt);
 
-  result = vector_store_->Search(query_emb, min_similarity_threshold_);
+  result = vector_store_->Search(query_emb, min_similarity_threshold_, request.model);
   auto end = std::chrono::steady_clock::now();
   result.latency_ms = std::chrono::duration<double, std::milli>(end - start).count();
 

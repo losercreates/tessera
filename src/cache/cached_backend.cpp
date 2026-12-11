@@ -43,6 +43,8 @@ Status CachedCompletionBackend::Complete(
       if (lookup.hit) {
         hit_count_.fetch_add(1, std::memory_order_relaxed);
         TelemetryRegistry::Instance().IncrementCacheHitsTotal(lookup.cache_tier);
+        TelemetryRegistry::Instance().IncrementTenantCacheHitsTotal(
+            lookup.cache_tier, request.model, request.tenant_id);
         *response = std::move(lookup.response);
         if (!request.correlation_id.empty()) {
           response->correlation_id = request.correlation_id;
@@ -56,6 +58,8 @@ Status CachedCompletionBackend::Complete(
       if (lookup.hit) {
         hit_count_.fetch_add(1, std::memory_order_relaxed);
         TelemetryRegistry::Instance().IncrementCacheHitsTotal("exact");
+        TelemetryRegistry::Instance().IncrementTenantCacheHitsTotal(
+            "exact", request.model, request.tenant_id);
         *response = std::move(lookup.response);
         if (!request.correlation_id.empty()) {
           response->correlation_id = request.correlation_id;
@@ -67,6 +71,8 @@ Status CachedCompletionBackend::Complete(
 
   miss_count_.fetch_add(1, std::memory_order_relaxed);
   TelemetryRegistry::Instance().IncrementCacheHitsTotal("miss");
+  TelemetryRegistry::Instance().IncrementTenantCacheHitsTotal(
+      "miss", request.model, request.tenant_id);
 
   // 2. Cache miss or bypass: forward to inner backend
   if (inner_backend_ == nullptr) {
@@ -86,6 +92,56 @@ Status CachedCompletionBackend::Complete(
   }
 
   return Status::OK();
+}
+
+Status CachedCompletionBackend::CompleteStream(
+    const ChatCompletionRequest& request,
+    const StreamChunkCallback& on_chunk,
+    ChatCompletionResponse* summary_response) {
+  ChatCompletionResponse local_resp;
+  ChatCompletionResponse* target = summary_response ? summary_response : &local_resp;
+
+  if (!request.no_cache) {
+    if (two_tier_cache_ != nullptr) {
+      auto lookup = two_tier_cache_->Lookup(request);
+      if (lookup.hit) {
+        hit_count_.fetch_add(1, std::memory_order_relaxed);
+        TelemetryRegistry::Instance().IncrementCacheHitsTotal(lookup.cache_tier);
+        TelemetryRegistry::Instance().IncrementTenantCacheHitsTotal(
+            lookup.cache_tier, request.model, request.tenant_id);
+        *target = std::move(lookup.response);
+        if (!request.correlation_id.empty()) {
+          target->correlation_id = request.correlation_id;
+        }
+        EmitSynthesizedSse(*target, on_chunk);
+        return Status::OK();
+      }
+    } else if (exact_cache_ != nullptr) {
+      auto lookup = exact_cache_->Lookup(request);
+      if (lookup.hit) {
+        hit_count_.fetch_add(1, std::memory_order_relaxed);
+        TelemetryRegistry::Instance().IncrementCacheHitsTotal("exact");
+        TelemetryRegistry::Instance().IncrementTenantCacheHitsTotal(
+            "exact", request.model, request.tenant_id);
+        *target = std::move(lookup.response);
+        if (!request.correlation_id.empty()) {
+          target->correlation_id = request.correlation_id;
+        }
+        EmitSynthesizedSse(*target, on_chunk);
+        return Status::OK();
+      }
+    }
+  }
+
+  miss_count_.fetch_add(1, std::memory_order_relaxed);
+  TelemetryRegistry::Instance().IncrementCacheHitsTotal("miss");
+  TelemetryRegistry::Instance().IncrementTenantCacheHitsTotal(
+      "miss", request.model, request.tenant_id);
+
+  if (inner_backend_ == nullptr) {
+    return Status::Internal("No inner backend configured in CachedCompletionBackend");
+  }
+  return inner_backend_->CompleteStream(request, on_chunk, target);
 }
 
 }  // namespace tessera

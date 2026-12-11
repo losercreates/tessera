@@ -12,7 +12,8 @@ namespace tessera {
 
 SemanticLookupResult MockVectorIndex::Search(
     const PromptEmbedding& query_embedding,
-    float min_similarity) {
+    float min_similarity,
+    std::string_view model_filter) {
   auto start = std::chrono::steady_clock::now();
   SemanticLookupResult result;
 
@@ -28,6 +29,9 @@ SemanticLookupResult MockVectorIndex::Search(
 
   for (const auto& item : items_) {
     if (item.has_ttl && now >= item.expires_at) {
+      continue;
+    }
+    if (!model_filter.empty() && item.record.model != model_filter) {
       continue;
     }
     float sim = PromptEmbedding::CosineSimilarity(query_embedding, item.record.embedding);
@@ -148,9 +152,23 @@ bool RediSearchVectorStore::InitializeSchema() {
   return true;
 }
 
+std::string RediSearchVectorStore::EscapeRediSearchTag(std::string_view tag) {
+  static constexpr std::string_view kSpecialChars = ",.<>{}[]\"':;!@#$%^&*()-+=~|/\\ ";
+  std::string escaped;
+  escaped.reserve(tag.size() + 8);
+  for (char c : tag) {
+    if (kSpecialChars.find(c) != std::string_view::npos) {
+      escaped.push_back('\\');
+    }
+    escaped.push_back(c);
+  }
+  return escaped;
+}
+
 SemanticLookupResult RediSearchVectorStore::Search(
     const PromptEmbedding& query_embedding,
-    float min_similarity) {
+    float min_similarity,
+    std::string_view model_filter) {
   auto start = std::chrono::steady_clock::now();
   SemanticLookupResult result;
 
@@ -165,12 +183,15 @@ SemanticLookupResult RediSearchVectorStore::Search(
 
   auto raw_blob = query_embedding.ToBinaryBlob();
   std::string vec_str(reinterpret_cast<const char*>(raw_blob.data()), raw_blob.size());
+  std::string knn_query = model_filter.empty()
+      ? "*=>[KNN 1 @vector $vec AS score]"
+      : "(@model:{" + EscapeRediSearchTag(model_filter) + "})=>[KNN 1 @vector $vec AS score]";
 
   auto resp = conn->Command({
       "FT.SEARCH", index_name_,
-      "*=>[KNN 1 @vector $vec AS score]",
+      knn_query,
       "PARAMS", "2", "vec", vec_str,
-      "RETURN", "3", "prompt", "response", "model",
+      "RETURN", "4", "prompt", "response", "model", "score",
       "SORTBY", "score",
       "DIALECT", "2"
   });

@@ -248,7 +248,140 @@ std::string TelemetryRegistry::ToPrometheusFormat() const {
     }
   }
 
+  // 6. Additive per-model / per-tenant metrics
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!tenant_requests_counters_.empty()) {
+      oss << "\n# HELP gateway_tenant_requests_total Total gateway requests partitioned by model, tenant, and status\n";
+      oss << "# TYPE gateway_tenant_requests_total counter\n";
+      for (const auto& [key, counter] : tenant_requests_counters_) {
+        auto p1 = key.find('|');
+        auto p2 = key.rfind('|');
+        if (p1 != std::string::npos && p2 != std::string::npos && p1 != p2) {
+          oss << "gateway_tenant_requests_total{model=\"" << key.substr(0, p1)
+              << "\",tenant=\"" << key.substr(p1 + 1, p2 - p1 - 1)
+              << "\",status=\"" << key.substr(p2 + 1)
+              << "\"} " << counter->load(std::memory_order_relaxed) << "\n";
+        }
+      }
+    }
+    if (!tenant_cache_counters_.empty()) {
+      oss << "\n# HELP gateway_tenant_cache_hits_total Cache outcomes partitioned by tier, model, and tenant\n";
+      oss << "# TYPE gateway_tenant_cache_hits_total counter\n";
+      for (const auto& [key, counter] : tenant_cache_counters_) {
+        auto p1 = key.find('|');
+        auto p2 = key.rfind('|');
+        if (p1 != std::string::npos && p2 != std::string::npos && p1 != p2) {
+          oss << "gateway_tenant_cache_hits_total{tier=\"" << key.substr(0, p1)
+              << "\",model=\"" << key.substr(p1 + 1, p2 - p1 - 1)
+              << "\",tenant=\"" << key.substr(p2 + 1)
+              << "\"} " << counter->load(std::memory_order_relaxed) << "\n";
+        }
+      }
+    }
+    if (!model_latency_histograms_.empty()) {
+      oss << "\n# HELP gateway_model_latency_ms End-to-end gateway latency partitioned by model and tenant\n";
+      oss << "# TYPE gateway_model_latency_ms histogram\n";
+      for (const auto& [key, hist] : model_latency_histograms_) {
+        auto p1 = key.find('|');
+        if (p1 == std::string::npos) continue;
+        std::string model = key.substr(0, p1);
+        std::string tenant = key.substr(p1 + 1);
+        HistogramSnapshot snap = hist->Snapshot();
+        for (size_t i = 0; i < snap.bucket_bounds.size(); ++i) {
+          oss << "gateway_model_latency_ms_bucket{model=\"" << model
+              << "\",tenant=\"" << tenant
+              << "\",le=\"" << snap.bucket_bounds[i] << "\"} "
+              << snap.bucket_counts[i] << "\n";
+        }
+        oss << "gateway_model_latency_ms_bucket{model=\"" << model
+            << "\",tenant=\"" << tenant << "\",le=\"+Inf\"} "
+            << snap.total_count << "\n";
+        oss << "gateway_model_latency_ms_sum{model=\"" << model
+            << "\",tenant=\"" << tenant << "\"} " << snap.sum << "\n";
+        oss << "gateway_model_latency_ms_count{model=\"" << model
+            << "\",tenant=\"" << tenant << "\"} " << snap.total_count << "\n";
+      }
+    }
+  }
+
   return oss.str();
+}
+
+void TelemetryRegistry::IncrementTenantRequestsTotal(
+    std::string_view model,
+    std::string_view tenant_id,
+    std::string_view status_code) {
+  std::string key = std::string(model) + "|" +
+                    (tenant_id.empty() ? std::string("anonymous") : std::string(tenant_id)) + "|" +
+                    std::string(status_code);
+  std::shared_ptr<std::atomic<uint64_t>> counter;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = tenant_requests_counters_.find(key);
+    if (it != tenant_requests_counters_.end()) {
+      counter = it->second;
+    } else {
+      counter = std::make_shared<std::atomic<uint64_t>>(0);
+      tenant_requests_counters_[key] = counter;
+    }
+  }
+  counter->fetch_add(1, std::memory_order_relaxed);
+}
+
+void TelemetryRegistry::IncrementTenantCacheHitsTotal(
+    std::string_view tier,
+    std::string_view model,
+    std::string_view tenant_id) {
+  std::string key = std::string(tier) + "|" + std::string(model) + "|" +
+                    (tenant_id.empty() ? std::string("anonymous") : std::string(tenant_id));
+  std::shared_ptr<std::atomic<uint64_t>> counter;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = tenant_cache_counters_.find(key);
+    if (it != tenant_cache_counters_.end()) {
+      counter = it->second;
+    } else {
+      counter = std::make_shared<std::atomic<uint64_t>>(0);
+      tenant_cache_counters_[key] = counter;
+    }
+  }
+  counter->fetch_add(1, std::memory_order_relaxed);
+}
+
+void TelemetryRegistry::RecordModelLatency(
+    std::string_view model,
+    std::string_view tenant_id,
+    double latency_ms) {
+  std::string key = std::string(model) + "|" +
+                    (tenant_id.empty() ? std::string("anonymous") : std::string(tenant_id));
+  std::shared_ptr<Histogram> hist;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = model_latency_histograms_.find(key);
+    if (it != model_latency_histograms_.end()) {
+      hist = it->second;
+    } else {
+      hist = std::make_shared<Histogram>();
+      model_latency_histograms_[key] = hist;
+    }
+  }
+  hist->Observe(latency_ms);
+}
+
+uint64_t TelemetryRegistry::GetTenantRequestsTotal(
+    std::string_view model,
+    std::string_view tenant_id,
+    std::string_view status_code) const {
+  std::string key = std::string(model) + "|" +
+                    (tenant_id.empty() ? std::string("anonymous") : std::string(tenant_id)) + "|" +
+                    std::string(status_code);
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = tenant_requests_counters_.find(key);
+  if (it != tenant_requests_counters_.end()) {
+    return it->second->load(std::memory_order_relaxed);
+  }
+  return 0;
 }
 
 void TelemetryRegistry::Reset() {
@@ -261,6 +394,9 @@ void TelemetryRegistry::Reset() {
 
   circuit_gauges_.clear();
   latency_histograms_.clear();
+  tenant_requests_counters_.clear();
+  tenant_cache_counters_.clear();
+  model_latency_histograms_.clear();
 }
 
 }  // namespace tessera

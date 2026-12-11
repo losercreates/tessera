@@ -129,3 +129,36 @@ TEST(VectorStoreTest, RediSearchFailOpenOnUnhealthyOrMockPool) {
   store.Clear();
 }
 
+TEST(VectorStoreTest, ModelFilterAndRediSearchTagEscaping) {
+  EXPECT_EQ(
+      RediSearchVectorStore::EscapeRediSearchTag("google/gemma-2-9b-it:free"),
+      "google\\/gemma\\-2\\-9b\\-it\\:free");
+
+  MockVectorIndex store;
+  PromptEmbedding emb;
+  emb.values[0] = 1.0f;
+  emb.Normalize();
+
+  SemanticCacheRecord rec_a;
+  rec_a.id = "rec-a";
+  rec_a.prompt = "Explain Raft consensus";
+  rec_a.model = "llama-3.3-70b";
+  rec_a.embedding = emb;
+  rec_a.response.id = "chatcmpl-llama";
+  rec_a.response.model = "llama-3.3-70b";
+  rec_a.response.choices.push_back(Choice{
+      .index = 0,
+      .message = ChatMessage{.role = "assistant", .content = "Llama answer"}
+  });
+  ASSERT_TRUE(store.Store(rec_a));
+
+  // Querying with matching model hits
+  auto hit = store.Search(emb, 0.95f, "llama-3.3-70b");
+  EXPECT_TRUE(hit.hit);
+  EXPECT_EQ(hit.response.id, "chatcmpl-llama");
+
+  // Querying with different model misses cleanly (0% cross-model false hits)
+  auto miss = store.Search(emb, 0.95f, "qwen2.5-7b");
+  EXPECT_FALSE(miss.hit);
+}
+

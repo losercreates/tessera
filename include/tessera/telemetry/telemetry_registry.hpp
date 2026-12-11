@@ -29,6 +29,24 @@ class TelemetryRegistry {
 
   void RecordUpstreamLatency(std::string_view provider, double latency_ms);
 
+  // Additive bounded per-model / per-tenant observability helpers
+  void IncrementTenantRequestsTotal(
+      std::string_view model,
+      std::string_view tenant_id,
+      std::string_view status_code);
+  void IncrementTenantCacheHitsTotal(
+      std::string_view tier,
+      std::string_view model,
+      std::string_view tenant_id);
+  void RecordModelLatency(
+      std::string_view model,
+      std::string_view tenant_id,
+      double latency_ms);
+  [[nodiscard]] uint64_t GetTenantRequestsTotal(
+      std::string_view model,
+      std::string_view tenant_id,
+      std::string_view status_code) const;
+
   // Dynamically registers an upstream provider for gauge and histogram tracking
   void RegisterProvider(std::string_view provider);
 
@@ -71,6 +89,11 @@ class TelemetryRegistry {
 
   // Upstream latency histograms: provider -> Histogram
   std::map<std::string, std::shared_ptr<Histogram>> latency_histograms_;
+
+  // Bounded per-model / per-tenant counters & histograms
+  std::map<std::string, std::shared_ptr<std::atomic<uint64_t>>> tenant_requests_counters_;
+  std::map<std::string, std::shared_ptr<std::atomic<uint64_t>>> tenant_cache_counters_;
+  std::map<std::string, std::shared_ptr<Histogram>> model_latency_histograms_;
 };
 
 }  // namespace tessera
