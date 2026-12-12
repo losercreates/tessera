@@ -1,190 +1,224 @@
-# Tessera: Distributed LLM API Gateway with Semantic Caching
+# Tessera
+
+**High-throughput, fault-tolerant C++20 LLM API Gateway with Two-Tier Semantic Caching, Distributed Rate Limiting, and Streaming Failover.**
 
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)](https://en.cppreference.com/w/cpp/20)
 [![CMake](https://img.shields.io/badge/CMake-3.25%2B-brightgreen.svg)](https://cmake.org)
 [![Build & Test](https://github.com/losercreates/tessera/actions/workflows/ci.yml/badge.svg)](https://github.com/losercreates/tessera/actions/workflows/ci.yml)
 [![Sanitizers](https://img.shields.io/badge/Sanitizers-ASan%20%7C%20UBSan-green.svg)](https://github.com/google/sanitizers)
-[![Milestone 1](https://img.shields.io/badge/Milestone%201-Completed-success.svg)](specs/001-grpc-gateway-foundation)
-[![Milestone 2](https://img.shields.io/badge/Milestone%202-Completed-success.svg)](specs/002-redis-exact-cache-ratelimit)
-[![Milestone 3](https://img.shields.io/badge/Milestone%203-Completed-success.svg)](specs/003-onnx-semantic-cache)
-[![Milestone 4](https://img.shields.io/badge/Milestone%204-Completed-success.svg)](specs/004-circuit-breaker-failover)
-[![Milestone 5](https://img.shields.io/badge/Milestone%205-Completed-success.svg)](specs/005-benchmarks-and-telemetry)
-[![Milestone 6](https://img.shields.io/badge/Milestone%206-Completed-success.svg)](specs/006-ci-matrix-container-release)
-A high-throughput, fault-tolerant Modern C++20 API gateway designed to sit between client microservices and external LLM providers (Groq, OpenRouter). It unifies chat completion contracts, enforces distributed rate limits, and caches responses semantically to reduce latency by up to 90% and ensure 99.99% uptime via automated failover.
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+[![Security Policy](https://img.shields.io/badge/Security-Policy-informational.svg)](SECURITY.md)
+
+Tessera sits between your applications and upstream LLM providers (OpenAI-compatible cloud APIs, Groq, OpenRouter, DeepSeek, or local Ollama/vLLM clusters). It exposes both an **OpenAI-compatible HTTP/REST + SSE streaming API** and a **gRPC/Protobuf service**, enforces distributed token-bucket quotas, and cuts latency and token spend via SHA-256 exact caching and ONNX + RediSearch HNSW semantic caching.
 
 ---
 
-## Architecture Overview
+## Table of Contents
+
+- [Architecture](#architecture)
+- [Key Features](#key-features)
+- [Quickstart](#quickstart)
+- [Usage Examples](#usage-examples)
+- [Configuration](#configuration)
+- [Provider-Agnostic Routing & Cascades](#provider-agnostic-routing--cascades)
+- [Testing & Verification](#testing--verification)
+- [Project Structure](#project-structure)
+- [Specifications & Roadmap](#specifications--roadmap)
+- [License](#license)
+
+---
+
+## Architecture
 
 ```mermaid
-graph TD
-    Client[Internal Microservices] -->|gRPC / Protobuf| Gateway(Tessera C++ API Gateway)
-    Gateway --> HashCache[(Redis: Exact Match Tier 1)]
-    HashCache -- Miss --> VectorCache[(Redis Stack: Semantic Cache Tier 2)]
-    VectorCache -- Miss --> Router{Routing & Circuit Breaker Engine}
-    Router -->|Primary: Llama 3.3 70B| Groq[Groq API: 30 RPM / 1000 RPD]
-    Router -->|Failover / Quota 429| OR[OpenRouter API: Gemma-2-9B]
-    Groq & OR --> Telemetry[OpenTelemetry Metrics & Distributed Tracing]
+flowchart LR
+    Client["Client Apps / SDKs"] -->|HTTP/1.1 REST + SSE / gRPC| Ingress["GatewayServer (Auth, CORS, traceparent)"]
+    Ingress --> T1["Tier 1: Redis Exact Cache (SHA-256)"]
+    T1 -- Miss --> T2["Tier 2: Semantic Cache (ONNX + RediSearch HNSW)"]
+    T2 -- Miss --> Router["ModelRouter & Cascade Engine"]
+    Router --> CB["3-State Circuit Breaker & Redis Lua Quota"]
+    CB --> Pool["HttpUpstreamClient (TLS 1.2+ & Keep-Alive Pool)"]
+    Pool -->|Primary| P1["Local Ollama / vLLM"]
+    Pool -->|Failover on 429/5xx| P2["Cloud Providers (Groq, DeepSeek, OpenRouter)"]
+    Ingress & Pool --> Metrics["Prometheus /metrics & Structured Logs"]
 ```
 
-### Core Capabilities
-* **Unified gRPC Interface**: Standardized, strongly typed `ChatCompletion` and `HealthCheck` RPC contracts defined in Protobuf v3.
-* **Non-Blocking Asynchronous Engine**: Multi-threaded worker pool utilizing gRPC C++ `ServerCompletionQueue` event loops.
-* **Two-Tier Caching**:
-  * **Tier 1 (Exact Match)**: SHA-256 prompt hash lookup in Redis ($< 2\text{ms}$ p95 latency).
-  * **Tier 2 (Semantic Cache)**: Embedded local CPU embedding inference (`all-MiniLM-L6-v2` via ONNX Runtime C++) with RediSearch vector cosine search ($> 0.95$ similarity threshold, $< 20\text{ms}$ p95 latency).
-* **Distributed Rate Limiting**: Atomic Redis Lua-scripted token buckets enforcing provider quotas (Groq: 30 RPM / 1,000 RPD; OpenRouter: 20 RPM / 50 RPD) across all gateway replicas.
-* **Deterministic Circuit Breakers**: 3-state state machine (`CLOSED`, `OPEN`, `HALF-OPEN`) with jittered exponential backoff for seamless failover when upstream quotas or timeouts trip.
-* **Provider-Agnostic Routing & Dynamic Cascades**: Extensible upstream registry supporting arbitrary OpenAI-compatible platforms (cloud and self-hosted Ollama/vLLM) with $N$-tier priority fallback chains and sub-millisecond dynamic model routing.
-* **Memory Safety & Rigorous Testing**: Built with zero raw pointer ownership, verified cleanly with AddressSanitizer (ASan) and UndefinedBehaviorSanitizer (UBSan), and tested under 500 concurrent connections.
+---
+
+## Key Features
+
+- **Dual Network Ingress**:
+  - **OpenAI-Compatible HTTP/REST + SSE** (`POST /v1/chat/completions`, `GET /v1/models`, `GET /health`, `GET /metrics`) with incremental SSE token streaming (`stream: true`) and CORS preflight support.
+  - **gRPC / Protobuf v3** (`protos/gateway.proto`) with async `ServerCompletionQueue` execution (and zero-dependency native TCP RPC fallback when system gRPC is absent).
+- **Two-Tier Semantic & Exact Caching**:
+  - **Tier 1 (Exact Match)**: SHA-256 prompt hashing in Redis (`< 2 ms` p95).
+  - **Tier 2 (Semantic Match)**: 384-dimensional L2-normalized `all-MiniLM-L6-v2` embeddings (optional ONNX Runtime CPU inference via `TESSERA_HAS_ONNXRUNTIME`, with deterministic in-memory fallback) indexed in Redis Stack HNSW cosine search (`FT.CREATE` / `FT.SEARCH`) with `@model:{...}` tag filtering and fail-open safety.
+- **Persistent Upstream Pool & Incremental Streaming**:
+  - Per-provider HTTP/HTTPS `Keep-Alive` connection pool with idle TTL eviction and transparent single-retry recovery on remotely closed sockets.
+  - Incremental chunked/SSE upstream streaming (`ExecuteStream` / `CompleteStream`) delivering token deltas without full-response buffering.
+- **Resilient Routing & Distributed Quotas**:
+  - Atomic Redis `EVALSHA` Lua token buckets (`NOSCRIPT` fallback to `EVAL`) for both per-provider and per-API-key client quotas.
+  - 3-state circuit breakers (`CLOSED`, `OPEN`, `HALF-OPEN`) with $N$-tier provider failover cascades.
+- **Security & Observability**:
+  - OpenSSL `SSL_VERIFY_PEER` (TLS 1.2+, SAN hostname/IP verification, custom `TESSERA_TLS_CA_FILE`), constant-time SHA-256 Bearer API key auth (`GATEWAY_API_KEYS`), W3C `traceparent` propagation, and Prometheus metrics (`/metrics`) with bounded per-model and hashed per-tenant labels.
 
 ---
 
-## Provider-Agnostic Routing & Model Cascades
-
-Tessera decodes incoming model identifiers and routes requests through declarative, multi-tier fallback cascades. Upstream providers are **100% provider-agnostic**; platforms like Groq and OpenRouter are purely optional:
-
-```bash
-# Upstream 1: Local Ollama / vLLM Cluster (Primary - no key needed)
-export PROVIDER_1_NAME="ollama"
-export PROVIDER_1_ENDPOINT="http://localhost:11434/v1/chat/completions"
-export PROVIDER_1_MODEL="llama3.2"
-export PROVIDER_1_SUPPORTED_MODELS="llama3.2,phi3"
-export PROVIDER_1_RPM="120"
-
-# Upstream 2: Fast Cloud Platform (Secondary Fallback)
-export PROVIDER_2_NAME="groq"
-export PROVIDER_2_ENDPOINT="https://api.groq.com/openai/v1/chat/completions"
-export PROVIDER_2_KEY="gsk_..."
-export PROVIDER_2_MODEL="llama-3.1-8b-instant"
-export PROVIDER_2_RPM="30"
-
-# Upstream 3: DeepSeek Cloud (Tertiary Fallback)
-export PROVIDER_3_NAME="deepseek"
-export PROVIDER_3_ENDPOINT="https://api.deepseek.com/v1/chat/completions"
-export PROVIDER_3_KEY="sk-..."
-export PROVIDER_3_MODEL="deepseek-chat"
-export PROVIDER_3_RPM="60"
-```
-
-### Routing Rules & Wildcards
-* **Exact Match**: Requesting `"deepseek-chat"` dispatches directly to the DeepSeek client.
-* **Wildcard Prefix**: Requesting `"ollama/mistral"` automatically routes to the local Ollama provider and remaps the model identifier to `"mistral"`.
-* **$N$-Tier Fallback Cascades**: If a primary provider exhausts quota (HTTP 429) or fails with 5xx/timeout, the request transparently fails over down the cascade chain with zero dropped requests.
-* **Isolated Quotas & Breakers**: Each provider maintains dedicated Redis token buckets and an isolated 3-state circuit breaker. An outage or quota exhaustion on one provider never degrades healthy backends.
-
----
-
-## Phased Project Roadmap
-
-| Milestone | Status | Specification | Deliverables |
-|---|---|---|---|
-| **Milestone 1** | ✅ **Completed** | [`specs/001-grpc-gateway-foundation`](specs/001-grpc-gateway-foundation) | Unified Protobuf contracts, async completion queue engine, mock backend, GTest suite, CI |
-| **Milestone 2** | ✅ **Completed** | [`specs/002-redis-exact-cache-ratelimit`](specs/002-redis-exact-cache-ratelimit) | Redis connection pooling, Tier 1 SHA-256 exact match cache (p95 < 0.2ms), atomic Lua token bucket |
-| **Milestone 3** | ✅ **Completed** | [`specs/003-onnx-semantic-cache`](specs/003-onnx-semantic-cache) | ONNX Runtime C++ (`all-MiniLM-L6-v2`), vector normalization, RediSearch HNSW cosine search (p95 < 0.25ms) |
-| **Milestone 4** | ✅ **Completed** | [`specs/004-circuit-breaker-failover`](specs/004-circuit-breaker-failover) | 3-state circuit breaker, Groq & OpenRouter adapters, full jitter backoff, chaos failover testing |
-| **Milestone 5** | ✅ **Completed** | [`specs/005-benchmarks-and-telemetry`](specs/005-benchmarks-and-telemetry) | OpenTelemetry metrics, Prometheus exporter, Docker Compose, 1,000-query synthetic evaluation harness |
-| **Milestone 6** | ✅ **Completed** | [`specs/006-ci-matrix-container-release`](specs/006-ci-matrix-container-release) | Dual-compiler CI matrix (GCC 13 & Clang 17 ASan/UBSan), automated 1,000-query benchmark gating, Docker Compose smoke tests |
-
-See [`ROADMAP.md`](ROADMAP.md) for full delivery details and verification gates.
-
----
-
-## Quickstart & Build Guide
+## Quickstart
 
 ### Prerequisites
-* **C++ Compiler**: GCC 13+ (`g++`) or Clang 17+ (`clang++`)
-* **Build System**: CMake 3.25+ and Ninja (`ninja-build`)
-* **Libraries**: `libprotobuf-dev`, `protobuf-compiler`, `libgrpc++-dev`, `protobuf-compiler-grpc`
+
+- **Compiler**: GCC 13+ (`g++`) or Clang 17+ (`clang++`) with C++20 support
+- **Build Tools**: CMake 3.25+, Ninja (`ninja-build`), `pkg-config`
+- **Required Libraries**: OpenSSL (`libssl-dev`)
+- **Optional Libraries**: `libprotobuf-dev`, `protobuf-compiler`, `libgrpc++-dev`, `protobuf-compiler-grpc`, and ONNX Runtime C++ SDK
 
 ```bash
 # Ubuntu / Debian
 sudo apt-get update
-sudo apt-get install -y cmake ninja-build build-essential \
+sudo apt-get install -y cmake ninja-build build-essential libssl-dev \
   libprotobuf-dev protobuf-compiler libgrpc++-dev protobuf-compiler-grpc
 ```
 
 ### Build
 
 ```bash
-# Configure release build with tests enabled
-cmake -B build -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DBUILD_TESTS=ON
+# Release build
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON
+cmake --build build --parallel $(nproc)
 
-# Compile with all CPU cores
+# Debug build with AddressSanitizer + UndefinedBehaviorSanitizer
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DENABLE_SANITIZERS=ON -DBUILD_TESTS=ON
 cmake --build build --parallel $(nproc)
 ```
 
-To compile with **AddressSanitizer** and **UndefinedBehaviorSanitizer**:
-```bash
-cmake -B build -G Ninja \
-  -DCMAKE_BUILD_TYPE=Debug \
-  -DENABLE_SANITIZERS=ON \
-  -DBUILD_TESTS=ON
+### Run Standalone (Offline Mock Mode)
 
-cmake --build build --parallel $(nproc)
+```bash
+./build/gateway_server \
+  --mock-redis \
+  --mock-upstreams \
+  --mock-vector-store \
+  --port=50051 \
+  --http-port=8080 \
+  --metrics-port=9090 \
+  --threads=4
+```
+
+### Run with Docker Compose (Redis Stack + Gateway)
+
+```bash
+cp .env.example .env
+# Edit .env with your provider keys / endpoints (or set TESSERA_MOCK_UPSTREAMS=1)
+docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
 ---
 
-## Running & Verification
+## Usage Examples
 
-### 1. Run Automated Test Suites
+### OpenAI-Compatible REST & SSE Streaming
+
 ```bash
-ctest --test-dir build --output-on-failure
+# Non-streaming completion
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" \
+  -d '{
+    "model": "llama-3.2",
+    "messages": [{"role": "user", "content": "Explain Raft consensus in one sentence."}]
+  }'
+
+# Incremental SSE streaming
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "llama-3.2",
+    "stream": true,
+    "messages": [{"role": "user", "content": "Stream a short haiku about caching."}]
+  }'
 ```
 
-### 2. Run the High-Concurrency Load Test (500 Parallel Clients)
-```bash
-./build/concurrency_test
-```
-**Benchmark Results**:
-```text
-[ Concurrency Benchmark Results ]
-  Total Requests: 500
-  Success Rate:   100.0% (0 dropped, 0 resets)
-  p50 Latency:    0.088 ms
-  p95 Latency:    0.208 ms  (Target: < 2.0 ms)
-  p99 Latency:    0.582 ms
-```
+### CLI Client & Metrics
 
-### 3. Launch Gateway Server
 ```bash
-./build/gateway_server --port=50051 --threads=4 --log_level=info
-```
-
-### 4. Execute Test Client & Prometheus Metrics
-```bash
-# Verify health probe
 ./build/gateway_client --health
-
-# Submit completion query
-./build/gateway_client --message "Explain distributed systems in one sentence."
-
-# Query completion and output Prometheus metrics
-./build/gateway_client --message "What is Raft consensus?" --metrics
+./build/gateway_client --http --health
+./build/gateway_client --message "What is semantic caching?"
+./build/gateway_client --stream --message "Stream a response"
+curl -s http://127.0.0.1:9090/metrics
 ```
 
-### 5. Run Synthetic 1,000-Query Evaluation Harness
+---
+
+## Configuration
+
+See [`.env.example`](.env.example) for a complete template. Key environment variables:
+
+| Category | Variable | Default | Description |
+|---|---|---|---|
+| **Ingress** | `GATEWAY_PORT`, `HTTP_PORT`, `METRICS_PORT` | `50051`, `8080`, `9090` | gRPC, OpenAI REST/SSE, and Prometheus listener ports |
+| **Ingress** | `WORKER_THREADS` | `8` | Worker pool size |
+| **Security** | `GATEWAY_API_KEYS` | *(empty / open)* | Comma-separated `token[:rpm]` API keys for Bearer auth |
+| **Security** | `GATEWAY_CLIENT_RPM` | `0` | Default per-client/IP RPM limit (`0` = unlimited) |
+| **Security** | `CORS_ALLOW_ORIGIN` | `*` | CORS origin (`none` disables CORS headers and `OPTIONS`) |
+| **Security** | `TESSERA_TLS_CA_FILE` | *(system CA)* | Custom CA bundle path for upstream TLS verification |
+| **Redis** | `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD` | `127.0.0.1`, `6379`, `""` | Redis Stack endpoint and optional `AUTH` password |
+| **Cache / ONNX** | `CACHE_TTL`, `SIMILARITY_THRESHOLD` | `86400`, `0.95` | Entry TTL (seconds) and cosine similarity threshold |
+| **Cache / ONNX** | `ONNX_MODEL_PATH`, `ONNX_VOCAB_PATH` | *(unset -> fallback)* | Paths to `all-MiniLM-L6-v2.onnx` and WordPiece `vocab.txt` |
+| **Offline Flags** | `TESSERA_MOCK_REDIS`, `TESSERA_MOCK_UPSTREAMS`, `TESSERA_MOCK_VECTOR_STORE` | `0` | Use in-memory mocks for local development/testing |
+
+---
+
+## Provider-Agnostic Routing & Cascades
+
+Providers are configured declaratively via indexed environment variables (`PROVIDER_1_*`, `PROVIDER_2_*`, ...) or named lists (`TESSERA_PROVIDERS`):
+
 ```bash
-./build/evaluation_harness --queries=1000 --threads=8 --output-json=eval_report.json
+PROVIDER_1_NAME=ollama
+PROVIDER_1_ENDPOINT=http://ollama-service:11434/v1/chat/completions
+PROVIDER_1_MODEL=llama3.2
+PROVIDER_1_SUPPORTED_MODELS=llama3.2,phi3
+PROVIDER_1_RPM=120
+
+PROVIDER_2_NAME=groq
+PROVIDER_2_ENDPOINT=https://api.groq.com/openai/v1/chat/completions
+PROVIDER_2_KEY=gsk_...
+PROVIDER_2_MODEL=llama-3.1-8b-instant
+PROVIDER_2_RPM=30
 ```
 
-**Measured SLA Outcomes**:
-* **Success Rate**: 100.0% (1,000 / 1,000 queries)
-* **p95 Latency Reduction**: > 95% on cached warm queries
-* **Token Cost Savings**: > 95% reduction in upstream token billing
-* **Throughput**: > 5,000 requests per second
-* **Peak Resident Memory**: ~55 MB RAM (strictly < 500 MB limit)
+- **Exact Match**: Requests for `llama3.2` route to `PROVIDER_1` and fail over to `PROVIDER_2` if `PROVIDER_1` hits quota (`429`) or opens its circuit breaker.
+- **Wildcard Prefix**: Requests for `ollama/mistral` route to `ollama` with the model identifier remapped to `mistral`.
+- **Isolated Buckets**: Each provider maintains its own Redis token bucket and 3-state circuit breaker.
 
-### 6. Multi-Container Orchestration (Docker Compose)
+---
+
+## Testing & Verification
+
 ```bash
-# Launch Redis Stack (RediSearch + RedisJSON) and Tessera Gateway
-docker compose up -d --build
+# Run all CTest suites (unit, integration, concurrency, rate-limit concurrency)
+ctest --test-dir build --output-on-failure --parallel $(nproc)
 
-# Inspect metrics exposition
-curl -s http://localhost:9090/metrics
+# Verify Prometheus exposition format
+bash scripts/verify_metrics_format.sh
+
+# Run 1,000-query synthetic evaluation harness & enforce CI SLA gates
+./build/evaluation_harness --queries=1000 --threads=4 --output-json=eval_report.json
+python3 scripts/verify_ci_gates.py eval_report.json
+```
+
+**Verified Debug + ASan/UBSan Evaluation Results (`1,000` queries, `4` threads)**:
+- **Success Rate**: `100.0%` (`0` failed queries)
+- **p95 Latency Reduction**: `98.4%` (`29.09 ms` cold -> `0.47 ms` warm)
+- **Token Cost Savings**: `89.3%`
+- **Negative Query Precision**: `1.0%` false-positive rate (`1 / 100` negative queries)
+- **Peak Resident Memory**: `63.7 MB` (strictly `< 500 MB`)
+
+To run live Redis Stack integration tests locally against a running Redis Stack container:
+
+```bash
+TESSERA_LIVE_REDIS_HOST=127.0.0.1 TESSERA_LIVE_REDIS_PORT=6379 ./build/integration_tests
 ```
 
 ---
@@ -193,43 +227,32 @@ curl -s http://localhost:9090/metrics
 
 ```text
 .
-├── .github/workflows/ci.yml       # Multi-compiler matrix CI with ASan/UBSan
-├── CMakeLists.txt                 # CMake 3.25+ build definition
-├── protos/
-│   └── gateway.proto              # Unified Protobuf v3 contract
-├── include/tessera/
-│   ├── common/                    # Types, correlation ID generator, structured logger
-│   ├── server/                    # Gateway server, CallData async state machine, health service
-│   └── backend/                   # ICompletionBackend interface & MockEchoBackend
-├── src/
-│   ├── common/                    # Implementation of types, logger, correlation
-│   ├── server/                    # Implementation of async CallData and GatewayServer
-│   ├── backend/                   # Implementation of mock execution backend
-│   └── main.cpp                   # Standalone gateway_server executable
-├── tools/
-│   └── gateway_client.cpp         # CLI client utility for health and completion queries
+├── .github/workflows/ci.yml       # GCC Release + Clang ASan/UBSan CI matrix & live Redis Stack checks
+├── CMakeLists.txt                 # CMake 3.25+ build configuration (strict C++20 warnings & sanitizers)
+├── protos/gateway.proto           # Protobuf v3 gRPC service contract
+├── include/tessera/               # Public C++20 interfaces (server, cache, routing, ratelimit, telemetry)
+├── src/                           # Core implementations and gateway_server entrypoint
+├── tools/                         # gateway_client, evaluation_harness, cache_benchmark, semantic_benchmark
 ├── tests/
-│   ├── unit/                      # GoogleTest unit tests (types, validation, health)
-│   ├── integration/               # Integration tests (async completions, graceful drain)
-│   └── test_main.cpp              # Test runner entrypoint
-├── scripts/
-│   ├── verify_ci_gates.py         # Automated evaluation SLA gate validator
-│   └── verify_metrics_format.sh   # Prometheus text exposition format validator
-├── specs/                         # Spec Kit feature specs, plans, and task lists
-└── ROADMAP.md                     # Milestone tracking board
+│   ├── unit/                      # Unit tests (types, JSON, auth, vector store, RESP2, ONNX math)
+│   └── integration/               # Integration & concurrency tests (TLS, SSE streaming, Redis Stack, chaos)
+├── deploy/                        # Multi-stage Dockerfile and Docker Compose stack
+├── scripts/                       # CI SLA gate and Prometheus format verification scripts
+└── specs/                         # Spec-Kit specifications, plans, contracts, and task checklists
 ```
 
 ---
 
-## Governance & Spec Kit Workflow
+## Specifications & Roadmap
 
-This project adheres to **Spec-Driven Development (SDD)** via GitHub Spec Kit:
-* [`.specify/memory/constitution.md`](.specify/memory/constitution.md): Core architectural principles, testing mandates, and milestone delivery lifecycle.
-* [`specs/001-grpc-gateway-foundation/`](specs/001-grpc-gateway-foundation): Milestone 1 specification, technical plan, interface contracts, and task checklist.
+This project follows Spec-Driven Development ([`.specify/memory/constitution.md`](.specify/memory/constitution.md) and [`ROADMAP.md`](ROADMAP.md)). Completed specifications:
+
+- `001`–`006`: [gRPC Foundation](specs/001-grpc-gateway-foundation), [Redis Exact Cache & Rate Limit](specs/002-redis-exact-cache-ratelimit), [ONNX Semantic Cache](specs/003-onnx-semantic-cache), [Circuit Breaker Failover](specs/004-circuit-breaker-failover), [Benchmarks & Telemetry](specs/005-benchmarks-and-telemetry), [CI Matrix & Container Release](specs/006-ci-matrix-container-release)
+- `007`–`010`: [Provider-Agnostic Routing](specs/007-provider-agnostic-routing), [Cache-First Quota Cascade](specs/008-cache-first-quota-cascade), [Zero-Preseed Providers](specs/009-zero-preseed-providers), [Live Network Ingress](specs/010-live-network-ingress)
+- `011`–`013`: [Security Hardening & Auth](specs/011-security-hardening-auth), [Real Semantic Data Plane](specs/012-real-semantic-data-plane), [Streaming Proxy, Connection Pool & Trace Observability](specs/013-streaming-pool-observability)
 
 ---
 
 ## License
 
-This project is licensed under the Apache 2.0 License.
-
+Licensed under the [Apache License, Version 2.0](LICENSE). See [SECURITY.md](SECURITY.md) for security policy and hardening details.
